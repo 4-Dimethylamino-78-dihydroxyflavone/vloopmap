@@ -1,0 +1,29 @@
+[package]
+name = "vloopmap"
+version = "0.1.0"
+edition = "2021"
+description = "Photos in, point cloud and camera poses out: Meta's LoopMap as one executable"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+# The only two crates of the default build: reading the photos. Same decoder vfold and vsky use.
+jpeg-decoder = { version = "0.3.2", default-features = false }
+png = "0.17"
+# The Vulkan backend's, and only in a build that asks for it (--features
+# vulkan): wgpu is some 150 crates. Same versions as dvlt-vk: one shader dialect.
+wgpu = { version = "30.0.1", optional = true }
+pollster = { version = "1.0.1", optional = true }
+# What wgpu itself reaches Vulkan through; used once, to ask how much memory is free.
+ash = { version = "0.38", optional = true }
+
+[features]
+# A second way to the card, for those CUDA does not run on: compute shaders
+# through Vulkan (or DX12, Metal). --backend picks; CUDA stays the first choice.
+vulkan = ["dep:wgpu", "dep:pollster", "dep:ash"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

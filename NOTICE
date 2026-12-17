@@ -1,0 +1,111 @@
+vloopmap
+Copyright (c) 2026 the vloopmap authors
+
+vloopmap is a derivative work of Meta's LoopMap. Its kernels
+(kernels/loopmap.cu) and its host code (src/model.rs, src/heads.rs,
+src/weights.rs, src/out.rs, the resize rule of src/img.rs) carry out the
+computation of LoopMap's published Python code in CUDA and Rust, and were
+written by reading that code and checked number by number against it.
+
+It is therefore made available only under the licence LoopMap itself carries,
+the FAIR Noncommercial Research License (see LICENSE, a verbatim copy of the
+one in LoopMap's repository). In short, and the LICENSE file is what counts:
+
+  - noncommercial research use only, for the program and for what it produces
+    (point clouds, camera poses and anything made from them);
+  - passing it on, changed or not, is allowed only under that same licence
+    and with a copy of it;
+  - a publication that uses it acknowledges the use of LoopMap.
+
+------------------------------------------------------------------------------
+Original work
+------------------------------------------------------------------------------
+LoopMap (Structure-from-Motion by Looping a Feedforward Transformer)
+Linfei Pan and others, 2026.
+Copyright (c) Meta Platforms, Inc. and affiliates.
+Licensed under the FAIR Noncommercial Research License.
+
+    Code:    https://github.com/facebookresearch/loopmap
+    Project: https://facebookresearch.github.io/loopmap/
+    Model:   https://huggingface.co/facebook/loopmap
+
+LoopMap in turn builds on VGGT-Omega and on the DINOv3 image encoder, both
+from Meta.
+
+------------------------------------------------------------------------------
+Built on
+------------------------------------------------------------------------------
+vdvlt
+Copyright (c) 2026 the vdvlt authors
+Licensed under the Apache License, Version 2.0.
+These files are vdvlt's, with names changed and the parts vloopmap does not
+need left out:
+
+  src/fsx.rs       atomic writes, error text for full disks and long paths
+  src/scan.rs      telling a folder, a list and loose photos apart, and what
+                   to say about a video or a HEIC
+  src/frames.rs    reading a frame list, ordering a folder
+  src/m3.rs        3x3 matrices, a symmetric eigen-solver
+  src/exif.rs      image size and EXIF orientation without decoding
+                   (vdvlt's src/img.rs)
+  src/post.rs      finding which way is up, rolling the camera of a photo
+                   stored sideways, filling colmap/images
+  src/export.rs    the glb, las, COLMAP and transforms.json writers
+
+Of these, vdvlt's NOTICE says src/post.rs and src/export.rs are ports of
+dvlt.cu's post-processing script (dvlt_postprocess.py) and the EXIF reader
+is a port of dvlt.cu's include/dvlt_preprocess.h; see dvlt.cu below.
+
+vloopmap is a program of its own and vdvlt does not drive it. Its flags,
+its output files (scene.ply, poses.json, the exports, run.txt) and its
+stdout/stderr/exit-code rules follow vdvlt's, as written down in vdvlt's
+docs/BACKEND.md, so that the two are used the same way.
+
+dvlt.cu - https://github.com/yassa9/dvlt.cu
+Copyright (c) 2026 yassa9 (https://github.com/yassa9)
+Licensed under the Apache License, Version 2.0.
+The upright step, the export formats and the EXIF reader came to vloopmap
+from dvlt.cu by way of vdvlt (above). The model code owes dvlt.cu nothing
+line by line, but the way it is built is dvlt.cu's: one weight file with the
+transformer matrices already rounded to bf16, hand written tensor-core
+kernels instead of a framework, a model that runs from one executable.
+
+dvlt-vk
+Copyright (c) 2026 the dvlt-vk authors
+Licensed under the Apache License, Version 2.0.
+The Vulkan backend (src/vk.rs, src/wgsl.rs) is built the way dvlt-vk is:
+compute shaders in WGSL through wgpu, queued and sent in batches, and
+tensor cores reached from a shader through wgpu's cooperative matrices. The
+shape of the fast matrix-product shader and of the tiled attention shader
+(16 queries to a workgroup, one shared array doing two jobs) is dvlt-vk's,
+rewritten for LoopMap's kernels and their arguments.
+
+Spirula Studio
+src/level.rs (levelling a scene on its ground and turning its walls onto
+the axes) follows what Spirula Studio's auto-align does. Spirula Studio is
+under the GNU GPL version 3; none of its code is in vloopmap, and
+src/level.rs was written from the idea alone.
+
+Pillow - https://python-pillow.github.io
+Copyright (c) 1997-2011 Secret Labs AB, (c) 1995-2011 Fredrik Lundh and
+contributors, (c) 2010 Jeffrey A. Clark and contributors. MIT-CMU licence.
+src/img.rs repeats the arithmetic of Pillow's 8-bit bicubic resampler
+(src/libImaging/Resample.c) so that the model sees the pixels it was trained
+on. No Pillow code is included.
+
+Two crates are compiled in, both under MIT or Apache-2.0 at the user's
+choice: jpeg-decoder and png (and what png depends on). A build made with
+--features vulkan compiles in wgpu, pollster and ash as well (MIT or
+Apache-2.0), and what they depend on (permissive licences of the same kind).
+
+------------------------------------------------------------------------------
+Model weights (not in this repository)
+------------------------------------------------------------------------------
+The LoopMap weights (the facebook/loopmap checkpoint) are not part of this
+repository and are not redistributed by it. They are released by Meta under
+the FAIR Noncommercial Research License, behind a form on Hugging Face that
+each user fills in for themselves. vloopmap does not download them:
+`vloopmap --convert model.safetensors` turns a checkpoint the user has
+obtained into the weights.loopmap file the program reads, on the user's own
+machine. That file is a derivative of Meta's weights and stays under the same
+licence.

@@ -1,0 +1,9 @@
+/target
+/dist
+/model
+/vloopmap.cfg
+# Meta's checkpoint and source checkout, and the papers: reference material, not part of this project.
+/loopmap
+/loopmap-main
+/docs/*.pdf
+/docs/*.lnk
