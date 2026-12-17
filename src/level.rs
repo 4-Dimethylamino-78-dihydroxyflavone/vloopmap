@@ -11,17 +11,25 @@
 
 use crate::m3::{self, M3, V3};
 use crate::util::say;
+use std::collections::HashSet;
 
 /// Points the planes are counted on.
 const SAMPLE: usize = 200_000;
-/// Planes looked for, largest first.
-const PLANES: usize = 6;
+/// Planes looked for, largest first. The walls are found on the way to the
+/// floor, and a room photographed from a desk has more of them in view.
+const PLANES: usize = 16;
 /// Guesses per plane.
 const GUESSES: usize = 1500;
 /// Half the thickness of a plane, as a fraction of the scene's size.
 const THICK: f64 = 0.01;
 /// The least share of the sample a plane holds.
-const SHARE: f64 = 0.03;
+const SHARE: f64 = 0.02;
+/// Ground is at least this `thin` (see Flat). Over some forty finished runs the
+/// best plane was either 0.55 and up or 0.52 and down, and with the latter
+/// another plane often came out best when other points were sampled.
+const THIN: f64 = 0.5;
+/// The side of the squares a plane's area is counted in, in half thicknesses.
+const SQUARE: f64 = 5.0;
 /// The ground lies within this many degrees of the cameras' up. Further off
 /// it is more likely a roof, a ramp or a hillside than a camera held badly.
 const TILT: f64 = 25.0;
@@ -29,6 +37,9 @@ const TILT: f64 = 25.0;
 const WALL: f64 = 0.25;
 /// Walls hold at least this share of the sample, and agree this well on a heading.
 const WALLS: (f64, f64) = (0.05, 0.5);
+/// Only this many planes, each with this share of the sample, have a say in the
+/// heading. The small ones after them tip the vote from one sampling to the next.
+const VOTERS: (usize, f64) = (6, 0.03);
 
 const UP: V3 = [0.0, 1.0, 0.0];
 
@@ -44,6 +55,56 @@ impl Plane {
     fn height(&self, p: V3) -> f64 {
         m3::dot(self.n, p) + self.d
     }
+}
+
+/// What tells the ground from the other flat things that face up.
+struct Flat {
+    /// Squares of the plane with points on them. Points are pixels, and a desk
+    /// near the camera has more of those than the floor across the room; this
+    /// is how much ground it covers, however near it was.
+    area: usize,
+    /// Of the points clear of the plane, the share above it: 1 for the floor
+    /// of a room, 0 for its ceiling.
+    on_top: f64,
+    /// Of the points within three half thicknesses of the plane, the share
+    /// within one. A surface has nearly all of them; a plane that only cuts
+    /// through a heap of things has a third.
+    thin: f64,
+}
+
+impl Flat {
+    /// `p` with its normal up.
+    fn of(p: &Plane, sample: &[V3], tol: f64) -> Flat {
+        // Two directions along the plane, whichever axis it faces.
+        let aside = if p.n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let e = m3::cross(p.n, aside);
+        let e = m3::scale(e, 1.0 / m3::norm(e));
+        let f = m3::cross(p.n, e);
+        let square = |q: V3, along: V3| (m3::dot(q, along) / (SQUARE * tol)).floor() as i64;
+        let (mut above, mut below, mut on, mut near) = (0usize, 0usize, 0usize, 0usize);
+        let mut squares: HashSet<(i64, i64)> = HashSet::new();
+        for q in sample {
+            let h = p.height(*q);
+            above += (h > 2.0 * tol) as usize;
+            below += (h < -2.0 * tol) as usize;
+            near += (h.abs() < 3.0 * tol) as usize;
+            if h.abs() < tol {
+                on += 1;
+                squares.insert((square(*q, e), square(*q, f)));
+            }
+        }
+        Flat {
+            area: squares.len(),
+            on_top: above as f64 / (above + below).max(1) as f64,
+            thin: on as f64 / near.max(1) as f64,
+        }
+    }
+}
+
+/// How good a ground `f` makes; the best one is levelled on. None: not the
+/// ground at all. When every plane is None the cameras' up stands.
+fn as_ground(f: &Flat) -> Option<f64> {
+    (f.on_top >= 0.5 && f.thin >= THIN).then_some(f.area as f64 * f.on_top * f.thin)
 }
 
 fn p64(p: [f32; 3]) -> V3 {
@@ -168,15 +229,8 @@ pub fn level(xyz: &[[f32; 3]], r: M3, measured: bool) -> M3 {
             if m3::dot(p.n, prior) < TILT.to_radians().cos() {
                 continue;
             }
-            let (mut above, mut below) = (0usize, 0usize);
-            for q in &sample {
-                let h = p.height(*q);
-                above += (h > 2.0 * tol) as usize;
-                below += (h < -2.0 * tol) as usize;
-            }
-            let on_top = above as f64 / (above + below).max(1) as f64;
-            let score = p.count as f64 * on_top;
-            if on_top >= 0.5 && ground.map_or(true, |g| score > g.2) {
+            let Some(score) = as_ground(&Flat::of(&p, &sample, tol)) else { continue };
+            if ground.map_or(true, |g| score > g.2) {
                 ground = Some((i, p, score));
             }
         }
@@ -202,7 +256,8 @@ pub fn level(xyz: &[[f32; 3]], r: M3, measured: bool) -> M3 {
     // The walls: whatever stands upright, folded by quarter turns so that the
     // four sides of a room or a building vote for one heading.
     let (mut sx, mut sy, mut weight) = (0.0, 0.0, 0.0);
-    for (i, f) in found.iter().enumerate() {
+    let least = VOTERS.1 * sample.len() as f64;
+    for (i, f) in found.iter().enumerate().take(VOTERS.0).take_while(|(_, f)| f.count as f64 >= least) {
         let v = m3::mulv(&turned, f.n);
         if Some(i) == skip || v[1].abs() > WALL {
             continue;
@@ -344,5 +399,77 @@ mod tests {
         let r = level(&pts, guess, false);
         assert!(m3::angle_deg(&m3::mul(&r, &m3::transpose(&guess))) < 46.0);
         assert!((m3::mulv(&r, m3::mulv(&m3::transpose(&guess), UP))[1] - 1.0).abs() < 1e-9, "the guess's up stands");
+    }
+
+    /// Even noise in -1..1.
+    fn noise(rng: &mut u64) -> f64 {
+        mix(rng) as f64 / u64::MAX as f64 * 2.0 - 1.0
+    }
+
+    /// A room as photographed from its desk: the floor far off and in few
+    /// pixels, the desk near, in more of them, strewn with paper and `lean`
+    /// degrees off level for it, and more walls, shelves' backs and cupboard
+    /// sides than floor. `shake` moves every point a little, as another
+    /// card's arithmetic does. The floor is level.
+    fn study(lean: f64, shake: u64) -> Vec<[f32; 3]> {
+        let mut rng = shake;
+        let mut pts: Vec<V3> = Vec::new();
+        let mut sheet = |w: usize, h: usize, at: &mut dyn FnMut(f64, f64) -> V3| {
+            for j in 0..h {
+                for i in 0..w {
+                    pts.push(at(i as f64 / w as f64, j as f64 / h as f64));
+                }
+            }
+        };
+        sheet(50, 50, &mut |u, v| [2.0 * u - 1.0, -1.0, 2.0 * v - 1.0]);
+        let slope = lean.to_radians().tan();
+        let mut paper = 7u64;
+        sheet(80, 80, &mut |u, v| {
+            let x = 0.9 * u - 0.9;
+            [x, -0.2 + slope * x + 0.02 * noise(&mut paper), 0.45 + 0.5 * v]
+        });
+        // Walls all round, and uprights between them, each with more points than the floor.
+        for k in 0..4 {
+            let z = 1.0 - 0.17 * k as f64;
+            sheet(64, 50, &mut |u, v| [2.0 * u - 1.0, 3.0 * v - 1.0, z]);
+            sheet(64, 50, &mut |u, v| [1.0 - 0.23 * k as f64, 3.0 * v - 1.0, 2.0 * u - 1.0]);
+        }
+        pts.iter().map(|p| f32s([0, 1, 2].map(|k| p[k] + 0.002 * noise(&mut rng)))).collect()
+    }
+
+    #[test]
+    fn a_small_floor_wins_over_a_desk_with_more_points_on_it() {
+        for shake in 1..=6 {
+            let up = m3::mulv(&m3::transpose(&level(&study(5.0, shake), m3::IDENT, false)), UP);
+            let off = up[1].clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(off < 0.3, "shaken {shake}: up is {off:.2} deg from the floor's, {up:?}");
+        }
+    }
+
+    #[test]
+    fn a_heap_with_no_floor_in_sight_leaves_up_to_the_cameras() {
+        // Points all through a box: any plane through it has its share of them, and none is a surface.
+        for shake in 1..=6 {
+            let mut rng = shake;
+            let heap: Vec<[f32; 3]> = (0..40_000).map(|_| f32s([noise(&mut rng), 0.5 * noise(&mut rng), noise(&mut rng)])).collect();
+            let up = m3::mulv(&level(&heap, m3::IDENT, false), UP);
+            assert!(up[1] > 0.99999, "shaken {shake}: up went to {up:?}");
+        }
+    }
+
+    #[test]
+    fn a_plane_is_measured_by_the_ground_it_covers() {
+        let flat = Plane { n: UP, d: 0.0, count: 0 };
+        let sheet = |n: usize, thick: f64| -> Vec<V3> {
+            let mut rng = 3u64;
+            (0..n * n).map(|i| [(i % n) as f64 / n as f64, thick * noise(&mut rng), (i / n) as f64 / n as f64]).collect()
+        };
+        // The same square metre near the camera and far from it: 16 times the points, one area.
+        let (near, far) = (Flat::of(&flat, &sheet(200, 0.0), 0.02), Flat::of(&flat, &sheet(50, 0.0), 0.02));
+        assert!((100..=125).contains(&near.area) && near.area.abs_diff(far.area) <= 5, "{} and {} squares", near.area, far.area);
+        // A surface is thin. A plane through the middle of a heap holds a third of what is near it.
+        let heap = Flat::of(&flat, &sheet(200, 0.5), 0.02);
+        assert!(near.thin > 0.99 && (heap.thin - 1.0 / 3.0).abs() < 0.05, "{} {}", near.thin, heap.thin);
+        assert!((heap.on_top - 0.5).abs() < 0.02, "{}", heap.on_top);
     }
 }
