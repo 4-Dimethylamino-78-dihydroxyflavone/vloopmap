@@ -99,13 +99,17 @@ choice: jpeg-decoder and png (and what png depends on). A build made with
 Apache-2.0), and what they depend on (permissive licences of the same kind).
 
 ------------------------------------------------------------------------------
-Model weights (not in this repository)
+Model weights (not in this repository; converted, in its releases)
 ------------------------------------------------------------------------------
-The LoopMap weights (the facebook/loopmap checkpoint) are not part of this
-repository and are not redistributed by it. They are released by Meta under
-the FAIR Noncommercial Research License, behind a form on Hugging Face that
-each user fills in for themselves. vloopmap does not download them:
-`vloopmap --convert model.safetensors` turns a checkpoint the user has
-obtained into the weights.loopmap file the program reads, on the user's own
-machine. That file is a derivative of Meta's weights and stays under the same
-licence.
+The LoopMap weights (the facebook/loopmap checkpoint) are Meta's:
+Copyright (c) Meta Platforms, Inc. and affiliates, released under the FAIR
+Noncommercial Research License, for noncommercial research use only.
+
+They are not part of the source in this repository. Its releases carry them
+converted to weights.loopmap, the file the program reads. That file is a
+derivative of Meta's weights and is made available only under the same
+licence, a copy of which is beside it (WEIGHTS-LICENSE.txt). What the
+conversion changes is listed there and at the top of src/weights.rs.
+
+Meta gives out the original behind a form on Hugging Face.
+`vloopmap --convert model.safetensors` makes the same weights.loopmap from it.

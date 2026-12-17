@@ -12,7 +12,7 @@ vloopmap C:\Photos\scene --no-fold --no-sky --no-ppisp   ->  the model alone, on
 vloopmap --convert model.safetensors     ->  make the weight file, once
 ```
 
-Research use only: the model, its weights and this port are under Meta's FAIR Noncommercial Research License. See [Licence](#licence).
+**Noncommercial research use only.** That goes for this program, for the weights (Meta's own and the converted ones in the releases) and for every point cloud and camera pose made with them: all are under Meta's FAIR Noncommercial Research License. See [Licence](#licence).
 
 ## What it does
 
@@ -37,13 +37,19 @@ A sibling that fails costs its own step and a line saying so, not the run. `--sk
 
 ## The weights
 
-Meta publishes the checkpoint at [huggingface.co/facebook/loopmap](https://huggingface.co/facebook/loopmap) behind a form each user fills in, so `vloopmap` does not download it. Get `model.safetensors` (4.6 GB) yourself, then:
+The weights are Meta's, not this project's, and are **for noncommercial research use only**, under the same [FAIR Noncommercial Research License](LICENSE) as the program. Converting them does not change that. Using them in any form is accepting that licence. There are two ways to get them.
+
+**Already converted.** The release [v0.1.0](../../releases/tag/v0.1.0) has `weights.loopmap` in two parts, because GitHub takes no file over 2 GiB. Put `weights.loopmap.part1`, `weights.loopmap.part2` and `join-weights.bat` in the folder of `vloopmap.exe` and run `join-weights.bat`: it joins them into `model\weights.loopmap` and checks the result's SHA-256. `WEIGHTS-LICENSE.txt`, beside them, is the licence they come under; pass it on with them if you pass them on.
+
+**From Meta.** Meta publishes the checkpoint at [huggingface.co/facebook/loopmap](https://huggingface.co/facebook/loopmap) behind a form each user fills in. Get `model.safetensors` (4.6 GB) there, then:
 
 ```
 vloopmap --convert C:\Downloads\model.safetensors
 ```
 
-This writes `model\weights.loopmap` (2.8 GB) beside the executable; a second argument names another place. The checkpoint is not needed afterwards. Weights are looked for in this order: `-w`, `VLOOPMAP_WEIGHTS`, `weights =` in `vloopmap.cfg`, `model\weights.loopmap` beside the executable or up to two folders above it, `~/.cache/vloopmap/weights.loopmap`. A path you gave that does not exist is an error.
+This writes `model\weights.loopmap` (2.8 GB) beside the executable; a second argument names another place. The checkpoint is not needed afterwards. Both ways end in the same file, byte for byte.
+
+Weights are looked for in this order: `-w`, `VLOOPMAP_WEIGHTS`, `weights =` in `vloopmap.cfg`, `model\weights.loopmap` beside the executable or up to two folders above it, `~/.cache/vloopmap/weights.loopmap`. A path you gave that does not exist is an error.
 
 ## Memory
 
@@ -289,7 +295,7 @@ LoopMap gives a depth for every pixel and no confidence. `-c` (default 0.03) lea
 
 ## Not done
 
-- No `--fetch`: the checkpoint is behind Meta's form.
+- No `--fetch`: the program downloads nothing, the weights included.
 - No xyz, pcd or npz export. `vdvlt --post <output folder> -f xyz,pcd,npz` writes them from a finished run.
 - Sky removal and colour correction are not built in: they are `vsky` and `vppisp`, run when present. Without `vsky` the sky becomes points.
 - The heads run on a plain fp32 matrix product, 14 times slower per multiply-add than the bf16 one. They are a tenth to a quarter of a run. A tensor-core version would need its own accuracy check.
@@ -314,6 +320,6 @@ cargo build --release --features vulkan     the build with the Vulkan backend as
 
 ## Licence
 
-`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. This is not the Apache licence the rest of the family uses. [NOTICE](NOTICE) says what came from where.
+`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. The converted weights in the releases are Meta's weights in another layout and come under that licence too. This is not the Apache licence the rest of the family uses. [NOTICE](NOTICE) says what came from where.
 
 LoopMap: Linfei Pan and others, "Structure-from-Motion by Looping a Feedforward Transformer", 2026. If you publish work that used `vloopmap`, cite LoopMap.
