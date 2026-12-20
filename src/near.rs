@@ -1,13 +1,16 @@
-//! The sibling tools a run uses when they are there. vfold picks the views
+//! The sibling tools a run uses when they can be had. vfold picks the views
 //! of a folder too large to work whole, vsky finds the sky, vppisp evens out
 //! exposure and colour, and vmask, only when asked for, finds the people.
 //! None is needed: without them a run is the model alone. Each is looked for
 //! as vdvlt looks: where its environment variable says (VFOLD, VSKY, VPPISP,
 //! VMASK), beside vloopmap and up to four folders above
-//! it (the file itself, or a checkout's target/release), then on PATH.
+//! it (the file itself, or a checkout's target/release), then on PATH, then
+//! where an earlier run put it. One that is in none of those is fetched from
+//! its release when a run would use it (siblings.rs).
 
 use crate::img::Survey;
 use crate::out::Camera;
+use crate::siblings;
 use crate::util::say;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -29,20 +32,43 @@ pub fn find(name: &str) -> Result<Option<PathBuf>, String> {
             }
         }
     }
-    Ok(std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|p| p.is_file())))
+    Ok(std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|p| p.is_file())).or_else(|| siblings::kept(name)))
 }
 
 /// What `--sky` and its like ask for: Some(true) needs the tool, Some(false)
-/// leaves it out, None takes it when it is there.
-pub fn want(name: &str, asked: Option<bool>) -> Result<Option<PathBuf>, String> {
+/// leaves it out, None takes it when it can be had. One that is nowhere is
+/// fetched; a `plan` only says that it would be, and gives the place it would have.
+pub fn want(name: &str, asked: Option<bool>, plan: bool) -> Result<Option<PathBuf>, String> {
     if asked == Some(false) {
         return Ok(None);
     }
-    let found = find(name)?;
-    if found.is_none() && asked == Some(true) {
-        return Err(format!("{name} was asked for and is not beside vloopmap, in a checkout next to it, or on PATH ({} names it)", name.to_ascii_uppercase()));
+    if let Some(p) = find(name)? {
+        return Ok(Some(p));
     }
-    Ok(found)
+    let got = if plan {
+        siblings::would(name).map(|(p, what)| {
+            say(&format!("a run would first download {what}"));
+            p
+        })
+    } else {
+        siblings::fetch(name, false)
+    };
+    match got {
+        Ok(p) => Ok(Some(p)),
+        Err(e) if asked == Some(true) => Err(format!("{name} was asked for and is not beside vloopmap, in a checkout next to it, or on PATH ({} names it); {e}", name.to_ascii_uppercase())),
+        Err(e) => {
+            say(&format!("going on without {name}: {}", e.lines().next().unwrap_or_default()));
+            Ok(None)
+        }
+    }
+}
+
+/// Whether the photos' tags say they were all exposed alike, which leaves
+/// vppisp nothing to do.
+pub fn alike(paths: &[PathBuf]) -> bool {
+    let ev: Vec<Option<f32>> = paths.iter().map(|p| crate::exif::exposure(p)).collect();
+    let (lo, hi) = ev.iter().flatten().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
+    ev.iter().all(Option::is_some) && hi - lo < 0.05
 }
 
 /// Run a sibling to its end and say how long it took. What it prints goes
@@ -234,19 +260,31 @@ pub fn sky(vsky: &Path, on: &Photos) -> Result<Option<Pixels>, String> {
 
 /// The checkpoint vmask is run with: its own default, named so that what
 /// `can_mask` looked at is what the run uses.
-const PEOPLE_MODEL: &str = "yolo26x-seg.onnx";
+pub const PEOPLE_MODEL: &str = "yolo26x-seg.onnx";
 
 /// Whether vmask has its network, asked before anything is computed: it ships
-/// without one and downloads nothing, so a fresh copy of it cannot mask.
-pub fn can_mask(vmask: &Path) -> Result<(), String> {
+/// without one, so a fresh copy of it may not be able to mask. false: it has
+/// not, and can download it (`bring_network`).
+pub fn can_mask(vmask: &Path) -> Result<bool, String> {
     let got = Command::new(vmask).args(["inspect", PEOPLE_MODEL]).stdin(Stdio::null()).output().map_err(|e| format!("could not start {}: {e}", vmask.display()))?;
     if got.status.success() {
-        return Ok(());
+        return Ok(true);
+    }
+    let said = String::from_utf8_lossy(&got.stderr);
+    // One that names its --fetch knows it; an older one does not.
+    if said.contains("vmask --fetch") && crate::fetch::allowed() {
+        return Ok(false);
     }
     // Its advice ends on an option of its own, which is none of ours.
-    let said = String::from_utf8_lossy(&got.stderr);
     let said = said.split(", or pass --model").next().unwrap_or_default().trim();
     Err(format!("the people are to be left out, and vmask cannot run: {}", said.strip_prefix("vmask: ").unwrap_or(said)))
+}
+
+/// Have vmask download its network, which it knows the source and the sum of.
+pub fn bring_network(vmask: &Path) -> Result<(), String> {
+    let failed = |e| format!("the people are to be left out, and vmask could not get its network: {e}");
+    run("vmask gets the network it runs", vmask, &[os("--fetch"), os("--model"), os(PEOPLE_MODEL)]).map_err(failed)?;
+    if can_mask(vmask)? { Ok(()) } else { Err(failed("it says that it is still not there".into())) }
 }
 
 /// People and what they carry. A bag on somebody's back is a class of its own
@@ -341,9 +379,7 @@ pub fn even(vppisp: &Path, r: &Run, insist: bool) -> Result<Option<Vec<PathBuf>>
     if !stems_differ(r.paths) {
         return Err("two photos have the same file name, and it names its photos by them".into());
     }
-    let ev: Vec<Option<f32>> = r.paths.iter().map(|p| crate::exif::exposure(p)).collect();
-    let (lo, hi) = ev.iter().flatten().fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(*v), h.max(*v)));
-    if !insist && ev.iter().all(Option::is_some) && hi - lo < 0.05 {
+    if !insist && alike(r.paths) {
         say("every photo was exposed alike: nothing for vppisp to even out (--ppisp does it anyway)");
         return Ok(None);
     }
@@ -378,9 +414,11 @@ mod tests {
 
     #[test]
     fn a_sibling_that_is_not_there_is_an_error_only_when_asked_for() {
-        assert_eq!(want("vnosuchtool", Some(false)).unwrap(), None);
-        assert_eq!(want("vnosuchtool", None).unwrap(), None);
-        assert!(want("vnosuchtool", Some(true)).unwrap_err().contains("asked for"));
+        for plan in [false, true] {
+            assert_eq!(want("vnosuchtool", Some(false), plan).unwrap(), None);
+            assert_eq!(want("vnosuchtool", None, plan).unwrap(), None);
+            assert!(want("vnosuchtool", Some(true), plan).unwrap_err().contains("asked for"));
+        }
     }
 
     /// vppisp's own arithmetic (its io::geometry and projection), for a set of upright sizes.

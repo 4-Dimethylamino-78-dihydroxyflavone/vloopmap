@@ -1,6 +1,6 @@
 # vloopmap
 
-Photos in, point cloud and camera poses out. `vloopmap` is Meta's [LoopMap](https://github.com/facebookresearch/loopmap) run natively on an NVIDIA card: one executable of about 2 MB, no Python, no PyTorch, no CUDA toolkit on the machine that runs it. It is a tool of its own: nothing else has to be installed or running, and no other program drives it. A second build reaches cards CUDA does not run on, through Vulkan ([Other cards](#other-cards)). It follows the same habits as its sibling tools (vdvlt, vfold, vsky, vppisp, vground), so what it writes can be handed to them.
+Photos in, point cloud and camera poses out. `vloopmap` is Meta's [LoopMap](https://github.com/facebookresearch/loopmap) run natively on an NVIDIA card: one executable of about 3 MB, no Python, no PyTorch, no CUDA toolkit on the machine that runs it. It is a tool of its own: nothing else has to be installed or running, and no other program drives it. The executable can be copied alone to another Windows computer: what it needs besides, the weights first of all, it downloads there once ([Downloads](#downloads)). A second build reaches cards CUDA does not run on, through Vulkan ([Other cards](#other-cards)). It follows the same habits as its sibling tools (vdvlt, vfold, vsky, vppisp, vground), so what it writes can be handed to them.
 
 ```
 vloopmap C:\Photos\scene                 ->  C:\Photos\scene_out_loopmap
@@ -12,7 +12,8 @@ vloopmap C:\Photos\scene -f colmap,glb  ->  only these exports beside the cloud 
 vloopmap C:\Photos\scene --people        ->  the people vmask finds stay out of the points
 vloopmap C:\Photos\scene --plan          ->  say what would run, run nothing
 vloopmap C:\Photos\scene --no-fold --no-sky --no-people --no-ppisp   ->  the model alone, on every photo
-vloopmap --convert model.safetensors     ->  make the weight file, once
+vloopmap --fetch                         ->  gather all it can need in its folder now, run nothing
+vloopmap --convert model.safetensors     ->  make the weight file oneself
 ```
 
 **Noncommercial research use only.** That goes for this program, for the weights (Meta's own and the converted ones in the releases) and for every point cloud and camera pose made with them: all are under Meta's FAIR Noncommercial Research License. See [Licence](#licence).
@@ -28,7 +29,7 @@ vloopmap --convert model.safetensors     ->  make the weight file, once
 
 **Thirty minutes.** A run is held inside `--minutes` (default 30; 0 is no limit). A folder of thousands is thinned evenly before `vfold` reads it, the working size is chosen so that a pass takes at most a ninth of the budget (and never over a minute), and the passes end when another would not fit. Three passes are always run, so a small `--minutes` on a large set can be overrun (asked for 6 minutes on a set whose three passes and sibling steps take 9, the run took 9): the plan says so before anything is computed.
 
-Three sibling tools are used on the way when they are found (beside `vloopmap`, in a source checkout next to it, on `PATH`, or where `VFOLD`, `VSKY`, `VPPISP` point), each only where the photos call for it, and a fourth, `vmask` (`VMASK`), only when asked for. None is needed: without them the six steps above are the whole run.
+Three sibling tools are used on the way, each only where the photos call for it, and a fourth, `vmask` (`VMASK`), only when asked for. They are found beside `vloopmap`, in a source checkout next to it, on `PATH`, or where `VFOLD`, `VSKY`, `VPPISP` point; on Windows one of the three that is nowhere is [downloaded](#downloads). None is needed: without them the six steps above are the whole run, and one that cannot be had costs a line saying so.
 
 - **vfold**, before step 1, for a set so large that keeping a pass under a minute would mean working under 384 px: it picks the views that cover the set (as many as stay quick at 512, about 173 for 3:2 photos) and those are worked at the full size. That goes for a folder, for several inputs given as one set, and for the frames of a video; photos named one by one or in a list are worked as named. `--fold N` names the number, `--no-fold` works every photo.
 - **vsky**, before step 3: it finds the sky in each photo, and those pixels never become points. The model still sees the photos as they were shot; nothing is painted out. Under half a percent of sky, the step does nothing.
@@ -37,13 +38,36 @@ Three sibling tools are used on the way when they are found (beside `vloopmap`, 
 
 **The cameras are refined** before the points are made ([src/refine.rs](src/refine.rs); `--no-refine` or `refine = off` leaves them as the model gave them). The model's poses are right to a pixel or two of its working size, which is ten to twenty pixels of the photo; a splat trainer wants better. No feature detector is used and nothing outside the executable. The model's own depth says where a corner of one photo lands in another and how its surroundings are turned and scaled there, so the patch is drawn as the other photo would show it and looked for by correlation near that place. Those matches go into a bundle adjustment, twice, over the poses, the points, and for each lens setting a focal scale, two radial distortion terms and how far the lens looks off the middle of the sensor. That last one mattered most: with the principal point pinned to the image centre, a phone's cameras stayed 10 px out however good the matches. Each point is held near the depth the model gave it, or a long row of photos stretches and bends. A photo with too few matches keeps its pose; if the adjustment does not improve on the model the cameras are left alone and the run says so.
 
-A sibling that fails costs its own step and a line saying so, not the run. `--sky`, `--people` or `--ppisp` typed with the tool missing is an error before anything runs, and so is `--people` when `vmask` has no `yolo26x-seg.onnx` (it ships without: its README says where to get it and where it goes). What they write goes to `<output>/prep` and is removed after a good run (`--keep-prep` keeps it).
+A sibling that fails costs its own step and a line saying so, not the run. `--sky`, `--people` or `--ppisp` typed when the tool is missing and cannot be downloaded is an error before anything runs, and so is `--people` when `vmask` has no `yolo26x-seg.onnx` (it ships without) and cannot download it. A `vmask` that knows `--fetch` is asked to, with `vmask --fetch --model yolo26x-seg.onnx`, once it is known that the run can go ahead; an older one is not, and its README says where the file comes from and where it goes. What they write goes to `<output>/prep` and is removed after a good run (`--keep-prep` keeps it).
+
+## Downloads
+
+What a run needs and cannot find is downloaded before its thirty minutes start to count, and kept. Before the first download the run is gone through as `--plan` would: photos that cannot be read, too little memory on the card or too little disk (the weights' share included) end it there. For a video, ffmpeg comes before that look, because nothing can be said of the video without it; only the photos with it and the room for two frames are checked earlier.
+
+| what | when | size | goes to |
+|---|---|---|---|
+| the weights | any run | 2.8 GB (4.2 GB of disk while the halves are joined) | `model\` beside the executable, else `~/.cache/vloopmap` |
+| vsky, with its network | unless `--no-sky` | 91 MB | `runtime\` beside the executable, else `~/.cache/v-tools` |
+| vppisp | when the photos were not all exposed alike, or `--ppisp` | 3 MB | the same |
+| vfold, with its network | when the set is large enough for it, or `--fold N` | 162 MB | the same |
+| ffmpeg 8.1 (GPLv3, a program of its own) | for a video | 109 MB | the same |
+
+- Each file is pinned: its size and SHA-256 are in the source ([src/needs.rs](src/needs.rs), [src/siblings.rs](src/siblings.rs)), and a download that differs is not used. One that was cut off goes on where it stopped. The licence each comes under is printed before it is fetched.
+- Somebody at the keyboard is asked before the weights; `-y` answers that. With nobody there they are fetched and the run says so.
+- `--fetch` makes the folder of the executable complete and exits. All of the table goes into `model\` and `runtime\` there (when the folder can be written to), also what this machine already has in `~/.cache` or on `PATH`: the weights and the networks are copied from there, the rest is downloaded. That folder can be copied to a computer with no network. A folder that has only done a run may not be: a run uses what it finds elsewhere on the machine and does not copy it.
+- `--no-fetch`, or `V_NO_FETCH=1`, downloads nothing: missing weights are then an error that says how to get them by hand. `V_FETCH_FROM` names a folder or an address that holds the same files and is used instead of where they are published.
+- `--plan` downloads nothing and says what a run would. The plan of a video needs ffmpeg to be there.
+- The sibling tools and ffmpeg are fetched on Windows only. `vmask` has no public release, so `--people` needs a copy of it put there by hand; its network it downloads itself (252 MB). `vloopmap --fetch --people` has it do so.
+- **The fetched `vsky` and `vfold` (0.1.0) work on the CPU** unless the machine has the CUDA 12 toolkit and cuDNN 9 on `PATH`: their zips do not carry those libraries. They say that CUDA is unavailable and go on, with the same result. Timed on 60 photos of 1024x678, on a 12-thread machine that had other work: `vsky` 0.67 s a photo, `vfold` 0.48 s a photo. The plan counts with those figures for a fetched copy, so `vfold` is shown fewer photos of a very large set. `vppisp` uses the card through its graphics driver.
+- The transfer is done by the `curl` and `tar` that Windows 10 and later carry.
 
 ## The weights
 
-The weights are Meta's, not this project's, and are **for noncommercial research use only**, under the same [FAIR Noncommercial Research License](LICENSE) as the program. Converting them does not change that. Using them in any form is accepting that licence. There are two ways to get them.
+The weights are Meta's, not this project's, and are **for noncommercial research use only**, under the same [FAIR Noncommercial Research License](LICENSE) as the program. Converting them does not change that. Using them in any form is accepting that licence. There are three ways to get them.
 
-**Already converted.** The release [v0.1.0](../../releases/tag/v0.1.0) has `weights.loopmap` in two parts, because GitHub takes no file over 2 GiB. Put `weights.loopmap.part1`, `weights.loopmap.part2` and `join-weights.bat` in the folder of `vloopmap.exe` and run `join-weights.bat`: it joins them into `model\weights.loopmap` and checks the result's SHA-256. `WEIGHTS-LICENSE.txt`, beside them, is the licence they come under; pass it on with them if you pass them on.
+**By running.** The first run downloads them, already converted, from the release below, or `vloopmap --fetch` does.
+
+**Already converted, by hand.** The release [v0.1.0](../../releases/tag/v0.1.0) has `weights.loopmap` in two parts, because GitHub takes no file over 2 GiB. Put `weights.loopmap.part1`, `weights.loopmap.part2` and `join-weights.bat` in the folder of `vloopmap.exe` and run `join-weights.bat`: it joins them into `model\weights.loopmap` and checks the result's SHA-256. `WEIGHTS-LICENSE.txt`, beside them, is the licence they come under; pass it on with them if you pass them on.
 
 **From Meta.** Meta publishes the checkpoint at [huggingface.co/facebook/loopmap](https://huggingface.co/facebook/loopmap) behind a form each user fills in. Get `model.safetensors` (4.6 GB) there, then:
 
@@ -51,7 +75,7 @@ The weights are Meta's, not this project's, and are **for noncommercial research
 vloopmap --convert C:\Downloads\model.safetensors
 ```
 
-This writes `model\weights.loopmap` (2.8 GB) beside the executable; a second argument names another place. The checkpoint is not needed afterwards. Both ways end in the same file, byte for byte.
+This writes `model\weights.loopmap` (2.8 GB) beside the executable; a second argument names another place. The checkpoint is not needed afterwards. All three end in the same file, byte for byte.
 
 Weights are looked for in this order: `-w`, `VLOOPMAP_WEIGHTS`, `weights =` in `vloopmap.cfg`, `model\weights.loopmap` beside the executable or up to two folders above it, `~/.cache/vloopmap/weights.loopmap`. A path you gave that does not exist is an error.
 
@@ -188,7 +212,7 @@ Not tested: any card but this one, AMD's and Intel's drivers, Linux, and the DX1
 
 `vloopmap` needs none of these and none of them needs it. They meet only through files and command lines.
 
-- **vfold, vsky, vppisp** are run by `vloopmap` itself when they are there (see [What it does](#what-it-does)). A list `vfold` wrote is taken as it is. A video is not handed to `vfold`: `vloopmap` takes the frames itself, by how far the picture has moved ([Video](#video)), and `vfold` sees them only if there are still too many.
+- **vfold, vsky, vppisp** are run by `vloopmap` itself (see [What it does](#what-it-does)). A list `vfold` wrote is taken as it is. A video is not handed to `vfold`: `vloopmap` takes the frames itself, by how far the picture has moved ([Video](#video)), and `vfold` sees them only if there are still too many.
 - **By hand**: `vsky --strip`, `vsky --cull` and `vppisp --recon` read `poses.json` and `scene.ply` and assume DVLT's geometry (a 14-pixel grid, one frame size for the whole set). On a `vloopmap` folder that is within 4 pixels of 512 when every photo is held the same way, and off by about a quarter of the frame (82 of 341 pixels, measured) when upright and wide photos are mixed. The default run hands `vppisp` cameras rewritten for its arithmetic ([src/near.rs](src/near.rs), `for_vppisp`), so let `vloopmap` drive them.
 - **Trainers and viewers**: the COLMAP model, `transforms.json`, glb and las come from `vloopmap` itself (see [What it writes](#what-it-writes)). The files are named and laid out as `vdvlt` names them, so whatever reads a `vdvlt` output folder reads this one.
 - **Not an engine of vdvlt.** `vdvlt` drives DVLT and does not know `vloopmap`; that is on purpose. The flags happen to be the ones vdvlt's `docs/BACKEND.md` lists (`-b -w -o -c -s -k` and a frame list), so the two tools are typed the same way.
@@ -252,7 +276,7 @@ Meta's loader refuses a set that mixes shapes or ways of holding the camera, so 
 
 ## Video
 
-A video is an input like a photo. It can be named alone, among photos, or in a list, and a folder that holds videos and no photos is its videos. In a folder that holds both, the photos are the input and the run says the videos were left alone: name a video to have it worked. `ffmpeg` and `ffprobe` do the decoding and have to be beside `vloopmap` or on `PATH` (or `FFMPEG` names the first); nothing is linked in.
+A video is an input like a photo. It can be named alone, among photos, or in a list, and a folder that holds videos and no photos is its videos. In a folder that holds both, the photos are the input and the run says the videos were left alone: name a video to have it worked. `ffmpeg` and `ffprobe` do the decoding: the ones beside `vloopmap` or on `PATH` (or `FFMPEG` names the first), else, on Windows, a build that is [downloaded](#downloads) once. Nothing is linked in.
 
 ```
 vloopmap walk.mp4                 ->  walk_out_loopmap beside the video
@@ -378,9 +402,8 @@ LoopMap gives a depth for every pixel and no confidence. `-c` (default 0.03) lea
 
 ## Not done
 
-- No `--fetch`: the program downloads nothing, the weights included.
 - No xyz, pcd or npz export. `vdvlt --post <output folder> -f xyz,pcd,npz` writes them from a finished run.
-- Sky removal, people removal and colour correction are not built in: they are `vsky`, `vmask` (with `--people`) and `vppisp`, run when present. Without `vsky` the sky becomes points.
+- Sky removal, people removal and colour correction are not built in: they are `vsky`, `vmask` (with `--people`) and `vppisp`, run as programs of their own. Without `vsky` the sky becomes points.
 - The masks are not handed on in the COLMAP folder or `transforms.json`.
 - The heads run on a plain fp32 matrix product, 14 times slower per multiply-add than the bf16 one. They are a tenth to a quarter of a run. A tensor-core version would need its own accuracy check.
 - Nothing is offloaded to RAM beyond that. A set whose stream does not fit the card at 256 px is refused, not paged.
@@ -400,10 +423,10 @@ cargo test --release
 cargo build --release --features vulkan     the build with the Vulkan backend as well
 ```
 
-`kernels/loopmap.fatbin` is embedded in the executable. The CUDA toolkit is needed to build it, not to run it.
+`kernels/loopmap.fatbin` is embedded in the executable. The CUDA toolkit is needed to build it, not to run it. `.cargo/config.toml` links the C runtime in, so the executable starts on a Windows without the Visual C++ redistributable; a `RUSTFLAGS` environment variable replaces that setting.
 
 ## Licence
 
-`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. The converted weights in the releases are Meta's weights in another layout and come under that licence too. This is not the Apache licence most of the family uses. `vmask` and the network it runs are AGPL-3.0: `vloopmap` starts it as a program of its own and carries nothing of it. [NOTICE](NOTICE) says what came from where.
+`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. The converted weights in the releases are Meta's weights in another layout and come under that licence too. This is not the Apache licence most of the family uses. `vmask` and the network it runs are AGPL-3.0: `vloopmap` starts it as a program of its own and carries nothing of it. So it does with ffmpeg, which is GPLv3. [NOTICE](NOTICE) says what came from where.
 
 LoopMap: Linfei Pan and others, "Structure-from-Motion by Looping a Feedforward Transformer", 2026. If you publish work that used `vloopmap`, cite LoopMap.

@@ -33,6 +33,8 @@ pub const ENCODER: u8 = 0;
 pub const LOOP: u8 = 1;
 pub const CAMERA: u8 = 2;
 pub const DEPTH: u8 = 3;
+/// Bytes of each stage in the weight file of the releases, in that order.
+const STAGE_BYTES: [u64; 4] = [607_060_032, 1_219_489_856, 814_260_288, 129_328_192];
 
 struct Entry {
     name: String,
@@ -310,6 +312,15 @@ impl Weights {
             entries.push(Entry { name, bf16: m[0] == 1, stage: m[1], dims, offset, bytes });
         }
         Ok(Weights { file, path: path.to_path_buf(), data_start, entries })
+    }
+
+    /// The released file by its sizes alone, for a plan made before the file
+    /// is here. There is nothing in it to load.
+    pub fn unseen() -> Result<Weights, String> {
+        let path = std::path::PathBuf::from(if cfg!(windows) { "NUL" } else { "/dev/null" });
+        let file = File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let entries = STAGE_BYTES.iter().zip([ENCODER, LOOP, CAMERA, DEPTH]).map(|(bytes, stage)| Entry { name: String::new(), bf16: false, stage, dims: Vec::new(), offset: 0, bytes: *bytes }).collect();
+        Ok(Weights { file, path, data_start: 0, entries })
     }
 
     /// Bytes a stage takes on the card.

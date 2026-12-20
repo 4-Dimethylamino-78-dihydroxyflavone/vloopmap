@@ -155,7 +155,7 @@ fn part(v: &mut [f64], share: f64) -> f64 {
 /// In stretches of the clip short enough to show one view, how much of the
 /// best frame's full-size sharpness the frame a measure picks has.
 fn blur(clip: &str) -> R {
-    let t = video::tools()?;
+    let t = video::tools(false)?;
     let c = video::probe(&t, &crate::scan::absolute(clip)?)?;
     say(&format!("{}: measuring at {} px, then sharpness alone at 960 px and at the clip's own size", c.path.display(), video::SHARP));
     let m = video::measure(&t, &c, video::SHARP)?;
@@ -667,7 +667,7 @@ fn kept(t: &video::Tools, c: &video::Clip, work: &Path) -> R<Measured> {
 }
 
 fn cams(clip: &str, sparse: &Path, work: &Path, specs: &[String]) -> R {
-    let t = video::tools()?;
+    let t = video::tools(false)?;
     let c = video::probe(&t, &crate::scan::absolute(clip)?)?;
     std::fs::create_dir_all(work.join("frames")).map_err(|e| format!("cannot make {}: {e}", work.display()))?;
     let mut m = kept(&t, &c, work)?;

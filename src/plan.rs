@@ -66,8 +66,15 @@ pub const MINUTES: u32 = 30;
 /// The most photos vfold is given to choose from. It decodes every one: a
 /// quarter of a second each for 24 megapixels on a hard disk, embedding
 /// included (1707 photos: 7 to 8 minutes). A third of the run is its share.
-pub fn fold_most(budget_s: f64) -> usize {
-    (budget_s / 3.0 / 0.28) as usize
+/// Without the card (`cpu`) half a second: 60 photos of 0.7 megapixels, on 12
+/// threads that had other work too. Larger photos add their decoding to that.
+pub fn fold_most(budget_s: f64, cpu: bool) -> usize {
+    (budget_s / 3.0 / if cpu { 0.48 } else { 0.28 }) as usize
+}
+
+/// Seconds vsky takes for a photo, on the card and without it (measured as above).
+pub fn sky_seconds(cpu: bool) -> f64 {
+    if cpu { 0.67 } else { 0.3 }
 }
 
 /// Seconds of work left when the passes end: the heads and the exports, and
@@ -306,6 +313,13 @@ mod tests {
         assert_eq!(pass_limit(Some(360.0)), 40.0);
         let (whole, tenth) = (quick_count(336, 512, ONE, QUICK_PASS), quick_count(336, 512, (0.1, 0.1), QUICK_PASS));
         assert!(tenth * 2 < whole && tenth * 4 > whole, "{tenth} of {whole}");
+    }
+
+    #[test]
+    fn siblings_without_the_card_get_more_time() {
+        // Half an hour: vfold has 600 s of it.
+        assert_eq!((fold_most(1800.0, false), fold_most(1800.0, true)), (2142, 1250));
+        assert!(sky_seconds(true) > 2.0 * sky_seconds(false));
     }
 
     #[test]

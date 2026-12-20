@@ -35,17 +35,27 @@ pub fn is_video_name(a: &str) -> bool {
 pub const SHARP: usize = 640;
 
 pub struct Tools {
-    ffmpeg: PathBuf,
-    ffprobe: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
 }
 
 /// ffmpeg and the ffprobe that comes with it, looked for as the siblings
-/// are: where FFMPEG says, beside vloopmap, on PATH.
-pub fn tools() -> Result<Tools, String> {
-    let missing = "a video is read through ffmpeg, which is not beside vloopmap or on PATH (FFMPEG names it; on Windows, winget install Gyan.FFmpeg gets it)";
-    let ffmpeg = crate::near::find("ffmpeg")?.ok_or(missing)?;
+/// are: where FFMPEG says, beside vloopmap, on PATH. None when either is nowhere.
+pub fn found() -> Result<Option<Tools>, String> {
+    let Some(ffmpeg) = crate::near::find("ffmpeg")? else {
+        return Ok(crate::needs::ffmpeg_kept().map(|[ffmpeg, ffprobe]| Tools { ffmpeg, ffprobe }));
+    };
     let beside = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
-    let ffprobe = if beside.is_file() { beside } else { crate::near::find("ffprobe")?.ok_or("ffprobe, which comes with ffmpeg, is not beside it or on PATH")? };
+    let ffprobe = if beside.is_file() { Some(beside) } else { crate::near::find("ffprobe")?.or_else(|| crate::needs::ffmpeg_kept().map(|two| two[1].clone())) };
+    Ok(ffprobe.map(|ffprobe| Tools { ffmpeg, ffprobe }))
+}
+
+/// The same, fetched when they are nowhere.
+pub fn tools(asked_for: bool) -> Result<Tools, String> {
+    if let Some(t) = found()? {
+        return Ok(t);
+    }
+    let [ffmpeg, ffprobe] = crate::needs::ffmpeg(asked_for).map_err(|e| format!("a video is read through ffmpeg and its ffprobe, which are not beside vloopmap or on PATH (FFMPEG names the first); {e}"))?;
     Ok(Tools { ffmpeg, ffprobe })
 }
 
@@ -944,7 +954,7 @@ pub fn take(t: &Tools, clips: &[Clip], dir: &Path, count: usize, asked: bool, st
 /// `vloopmap frames <clip> [table]`: measure a clip and say what there is
 /// in it; with a second path, write every frame's measurements there.
 pub fn look(clip: &str, table: Option<&str>, long: usize) -> Result<(), String> {
-    let t = tools()?;
+    let t = tools(false)?;
     let c = probe(&t, &crate::scan::absolute(clip)?)?;
     let (w, h) = c.shown();
     say(&format!("{}: {w}x{h}, {:.2} frames a second, {:.1} s", c.path.display(), c.fps, c.seconds));

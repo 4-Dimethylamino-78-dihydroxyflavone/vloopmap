@@ -9,6 +9,7 @@ mod check;
 mod cuda;
 mod exif;
 mod export;
+mod fetch;
 mod fisheye;
 mod frames;
 mod fsx;
@@ -20,6 +21,7 @@ mod level;
 mod m3;
 mod model;
 mod near;
+mod needs;
 mod ops;
 mod out;
 mod pano;
@@ -29,6 +31,8 @@ mod post;
 mod refine;
 mod run;
 mod scan;
+mod sha256;
+mod siblings;
 mod trial;
 mod util;
 mod video;
@@ -44,6 +48,12 @@ use std::process::ExitCode;
 
 fn go(argv: &[String]) -> Result<Option<String>, String> {
     let (argv, backend) = args::backend(argv)?;
+    let (argv, no_fetch) = args::no_fetch(&argv);
+    if no_fetch {
+        fetch::turn_off();
+        // The siblings a run starts may download too.
+        std::env::set_var("V_NO_FETCH", "1");
+    }
     match args::parse(&argv)? {
         Cmd::Help => {
             print!("{}", args::HELP);
@@ -53,7 +63,7 @@ fn go(argv: &[String]) -> Result<Option<String>, String> {
         Cmd::Check(secs) => check::run(backend, secs).map(|_| None),
         Cmd::Bench => check::bench(backend).map(|_| None),
         Cmd::Parity(dir, weights) => {
-            let w = args::find_weights(weights.as_deref())?;
+            let w = needs::weights(weights.as_deref(), false)?;
             parity::run(Path::new(&dir), &w, 8192, backend).map(|_| None)
         }
         Cmd::Up(dir, to) => level::again(Path::new(&dir), to.as_deref().map(Path::new)).map(|_| None),
@@ -97,7 +107,7 @@ fn go(argv: &[String]) -> Result<Option<String>, String> {
                     }
                 }
             }
-            run::run(&o).map(|d| Some(d.display().to_string()))
+            if o.fetch { needs::all(&o) } else { run::run(&o) }.map(|d| Some(d.display().to_string()))
         }
     }
 }

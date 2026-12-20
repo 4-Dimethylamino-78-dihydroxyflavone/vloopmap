@@ -30,7 +30,7 @@ pub fn write_atomic(path: &Path, body: impl FnOnce(&mut BufWriter<File>) -> io::
 
 /// Rename, retrying briefly: on Windows a viewer or a virus scanner that has
 /// the old file open makes the first attempt fail.
-fn replace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     let mut last = None;
     for attempt in 0..5 {
         match std::fs::rename(from, to) {

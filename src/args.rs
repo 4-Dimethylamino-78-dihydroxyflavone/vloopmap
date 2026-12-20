@@ -11,7 +11,8 @@ vloopmap - photos in, point cloud and camera poses out (LoopMap, natively on an 
 USAGE
   vloopmap <folder | list.txt | image... | video...> [output]
   vloopmap <folder | list.txt | image | video>... -o <output>   several inputs, one set
-  vloopmap --convert <model.safetensors> [weights.loopmap]   make the weight file, once
+  vloopmap --fetch                                           gather all it can need beside it and exit
+  vloopmap --convert <model.safetensors> [weights.loopmap]   make the weight file oneself
   vloopmap --plan <input...>                                 say what would run and exit
 
 OPTIONS
@@ -65,9 +66,10 @@ OPTIONS
                           more: clothes over an arm, reflections, and more that is no
                           person; 0.25 is vmask's own. Asks for --people by itself
       --ppisp / --no-ppisp  even out exposure and colour across the photos (vppisp)
-                          vfold, vsky and vppisp are used when they are found beside
-                          vloopmap, in a checkout next to it or on PATH, and only where
-                          the photos call for them. --sky and --ppisp insist on them
+                          vfold, vsky and vppisp are used only where the photos call
+                          for them: found beside vloopmap, in a checkout next to it or
+                          on PATH, else (on Windows) their releases are downloaded
+                          once. --sky and --ppisp insist on them
       --fisheye <deg>     how wide a circular fisheye sees across its disc of light (180
                           when not given). Such photos are found by their black frame
                           and drawn again as ordinary wide views before the model sees
@@ -84,16 +86,24 @@ OPTIONS
                           instead of using its middle cut to that shape (a photo held
                           the other way is no other shape: it is always used whole)
   -w, --weights <path>    weights.loopmap             (env VLOOPMAP_WEIGHTS)
+      --fetch             make the folder vloopmap is in complete, and exit: the weights
+                          (2.8 GB), the sibling tools and ffmpeg are put there, copied
+                          or downloaded, also where this machine has them elsewhere.
+                          The folder then works on a machine with no network. A run by
+                          itself downloads only what it needs and finds nowhere, once
+                          it knows that it can go ahead
+      --no-fetch          download nothing (env V_NO_FETCH=1). V_FETCH_FROM names a
+                          folder or an address that holds the files instead
       --backend <which>   auto (default), cuda, vulkan or vulkan-plain: how the card is
                           reached. CUDA is the quicker; vulkan is for cards it does not
                           run on, and is in builds made with --features vulkan.
                           vulkan-plain leaves the tensor cores alone
       --vram <MiB>        plan for this much free video memory instead of asking the card
       --vram              alone: print the card's total,free in MiB and exit
-      --plan              show what would run and exit
+      --plan              show what would run, and be downloaded first, and exit
       --config <path>     settings file (default: vloopmap.cfg beside the executable)
       --init              write a commented vloopmap.cfg beside the executable and exit
-  -y, --yes               accepted and ignored: vloopmap never asks
+  -y, --yes               do not ask before downloading the weights, the one thing asked
   -b                      no banner
   -h, --help              this text
   -V, --version           version
@@ -141,7 +151,7 @@ pub const CFG_TEMPLATE: &str = "\
 # conf    = 0.03    # fraction of the least trusted points left out of scene.ply
 # formats = ply,glb,las,colmap,transforms   # exports besides scene.ply and poses.json; none for none
 # vram    = 8000    # plan for this many MiB of free video memory
-# The sibling tools, used when found and where the photos call for them unless told here:
+# The sibling tools, used where they can be had and where the photos call for them unless told here:
 # frames  = 120     # frames taken from video, in all
 # move    = 0.15    # the share of the frame the picture moves between two frames taken from video
 # fold    = off     # or a number: the views vfold picks from a set too large to work whole
@@ -201,6 +211,10 @@ pub struct Opts {
     pub backend: crate::gpu::Backend,
     pub vram: Option<usize>,
     pub plan: bool,
+    /// Bring everything a run can need and exit.
+    pub fetch: bool,
+    /// Download without asking.
+    pub yes: bool,
     pub quiet: bool,
     pub config: Option<String>,
 }
@@ -239,6 +253,14 @@ pub fn backend(args: &[String]) -> Result<(Vec<String>, crate::gpu::Backend), St
         rest.drain(i..i + 2);
     }
     Ok((rest, which))
+}
+
+/// `--no-fetch` taken out of the arguments, wherever it stands: it applies to
+/// every command.
+pub fn no_fetch(args: &[String]) -> (Vec<String>, bool) {
+    let rest: Vec<String> = args.iter().filter(|a| *a != "--no-fetch").cloned().collect();
+    let off = rest.len() < args.len();
+    (rest, off)
 }
 
 pub fn parse(args: &[String]) -> Result<Cmd, String> {
@@ -317,8 +339,9 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
             "--no-refine" => o.refine = Some(false),
             "--keep-prep" => o.keep_prep = true,
             "--plan" => o.plan = true,
+            "--fetch" => o.fetch = true,
             "--init" => init = true,
-            "-y" | "--yes" => {}
+            "-y" | "--yes" => o.yes = true,
             "-b" => o.quiet = true,
             _ => return Err(format!("unknown option {a} (vloopmap --help lists them)")),
         }
@@ -352,7 +375,10 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
             return Err(format!("one input and one output at most: what is {p:?}? (several inputs are one set when -o names the output)"));
         }
     }
-    if o.inputs.is_empty() {
+    if o.fetch && !o.inputs.is_empty() {
+        return Err("--fetch takes no input: it brings what is not here yet and exits (a run brings what it needs by itself)".into());
+    }
+    if o.inputs.is_empty() && !o.fetch {
         return Ok(Cmd::Help);
     }
     check(&o)?;
@@ -465,28 +491,27 @@ pub fn default_weights_out() -> PathBuf {
 }
 
 /// The weight file: the one named (option, then VLOOPMAP_WEIGHTS, then the
-/// settings file), else model/weights.loopmap beside the executable or up
-/// to two folders above it, else the user's cache.
-pub fn find_weights(named: Option<&str>) -> Result<PathBuf, String> {
+/// settings file), else the first of `weight_places` that has it. None when
+/// it is nowhere; one that was named and is not there is an error.
+pub fn find_weights(named: Option<&str>) -> Result<Option<PathBuf>, String> {
     if let Some(p) = named.map(PathBuf::from).or_else(|| std::env::var_os("VLOOPMAP_WEIGHTS").map(PathBuf::from)) {
-        return if p.is_file() { Ok(p) } else { Err(format!("weights not found: {}", p.display())) };
+        return if p.is_file() { Ok(Some(p)) } else { Err(format!("weights not found: {}", p.display())) };
     }
-    let mut tried = Vec::new();
+    Ok(weight_places().into_iter().map(|d| d.join("weights.loopmap")).find(|p| p.is_file()))
+}
+
+/// Where the weights are looked for: model/ beside the executable or up to
+/// two folders above it, then the user's cache.
+pub fn weight_places() -> Vec<PathBuf> {
+    let mut places = Vec::new();
     let mut dir = exe_dir();
     for _ in 0..3 {
         let Some(d) = dir else { break };
-        tried.push(d.join("model").join("weights.loopmap"));
+        places.push(d.join("model"));
         dir = d.parent().map(Path::to_path_buf);
     }
-    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
-        tried.push(PathBuf::from(home).join(".cache").join("vloopmap").join("weights.loopmap"));
-    }
-    tried.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
-        format!(
-            "no weights.loopmap (looked in {}). Get model.safetensors from https://huggingface.co/facebook/loopmap (Meta's FAIR Noncommercial Research License has to be accepted there), then: vloopmap --convert model.safetensors",
-            tried.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-        )
-    })
+    places.extend(crate::fetch::model_homes().into_iter().skip(1));
+    places
 }
 
 #[cfg(test)]
@@ -549,6 +574,15 @@ mod tests {
         assert_eq!(backend(&v("--backend cuda scene -k 4")).unwrap(), (v("scene -k 4"), Backend::Cuda));
         assert_eq!(backend(&v("scene")).unwrap(), (v("scene"), Backend::Auto));
         assert!(backend(&v("scene --backend")).is_err() && backend(&v("scene --backend opengl")).is_err());
+    }
+
+    #[test]
+    fn fetching_is_a_command_of_its_own_and_can_be_turned_off_anywhere() {
+        let v = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        assert_eq!(no_fetch(&v("frames walk.mp4 --no-fetch")), (v("frames walk.mp4"), true));
+        assert_eq!(no_fetch(&v("scene --fetch")), (v("scene --fetch"), false));
+        assert!(run("--fetch --no-sky").fetch && run("scene -y").yes);
+        assert!(p("scene --fetch").unwrap_err().contains("no input"));
     }
 
     #[test]

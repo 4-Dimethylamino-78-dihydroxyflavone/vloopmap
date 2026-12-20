@@ -9,7 +9,7 @@ use crate::scan::{self, Input};
 use crate::util::say;
 use crate::weights::Weights;
 use crate::frames::Source;
-use crate::{exif, export, fisheye, frames, fsx, heads, img, keep, m3, near, out, pano, post, refine, video};
+use crate::{exif, export, fetch, fisheye, frames, fsx, heads, img, keep, m3, near, needs, out, pano, post, refine, siblings, util, video};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -157,8 +157,40 @@ fn output_bytes(points: usize, formats: &[&str], photos: &[PathBuf]) -> (u64, u6
     (points as u64 * per_point + text, copies)
 }
 
+/// Before the first download of a run, the run is gone through as --plan goes
+/// through it, without a word: photos that cannot be read, too little memory
+/// or a full disk are said now, not after gigabytes. Once is enough (`sure`).
+fn ahead(o: &Opts, g: &mut Gpu, sure: &mut bool) -> R {
+    if !*sure {
+        say("something has to be downloaded first: looking whether the run can go ahead");
+        let _quiet = util::Hush::new();
+        go(&Opts { plan: true, ..o.clone() }, Some(g))?;
+        *sure = true;
+    }
+    Ok(())
+}
+
+/// What can be known of a run on video while there is no ffmpeg to read it:
+/// the photos with it can be read, and the card has room for two frames.
+fn before_ffmpeg(w: &Weights, o: &Opts, photos: &[PathBuf], room: usize) -> R {
+    if !photos.is_empty() {
+        img::survey(photos, o.stretch)?;
+    }
+    let (h, wd) = img::size(1080, 1920, o.size.map_or(plan::SIZES[plan::SIZES.len() - 1], plan::snap));
+    let need = plan::least(w, Geom { f: 2, h, w: wd });
+    if need > room {
+        return Err(format!("out of memory: two frames of a video at {wd}x{h} need {} MiB on the card and {} MiB are free to use", need / MIB, room / MIB));
+    }
+    Ok(())
+}
+
 pub fn run(o: &Opts) -> R<PathBuf> {
-    let t_all = Instant::now();
+    go(o, None)
+}
+
+/// `card`: the one open already, when this is the look ahead of another run.
+fn go(o: &Opts, card: Option<&mut Gpu>) -> R<PathBuf> {
+    let mut t_all = Instant::now();
     let input = scan::classify(&o.inputs)?;
     let sources = frames::resolve(&input)?;
     if sources.is_empty() {
@@ -187,31 +219,97 @@ pub fn run(o: &Opts) -> R<PathBuf> {
             out_dir.display()
         ));
     }
-    // The siblings, each used where the photos call for it (near.rs). What they write goes to `work`.
-    let vfold = near::want("vfold", (o.fold == Some(0)).then_some(false))?;
-    let (vsky, vppisp) = (near::want("vsky", o.sky)?, near::want("vppisp", o.ppisp)?);
     // People may be what was photographed: they are left out only when that is asked for.
-    let vmask = near::want("vmask", Some(o.people == Some(true)))?;
-    if let Some(v) = &vmask {
-        near::can_mask(v)?;
+    let vmask = near::want("vmask", Some(o.people == Some(true)), o.plan)?;
+    let networked = vmask.as_deref().map_or(Ok(true), near::can_mask)?;
+    if o.plan && !networked {
+        say(&format!("a run would first have vmask download its network ({})", near::PEOPLE_MODEL));
     }
     let work = out_dir.join("prep");
     let budget = match o.minutes.unwrap_or(plan::MINUTES) {
         0 => None,
         m => Some(m as f64 * 60.0),
     };
-    let weights_path = args::find_weights(o.weights.as_deref())?;
-    let mut w = Weights::open(&weights_path)?;
-    let mut g = Gpu::open(o.backend)?;
-    let (mut total, mut free) = plan::card(&g);
-    if let Some(mib) = o.vram {
-        free = mib * MIB;
-        total = total.max(free);
+    // The card first: a machine without one it can use downloads nothing.
+    let mut own;
+    let g = match card {
+        Some(g) => g,
+        None => {
+            own = Gpu::open(o.backend)?;
+            &mut own
+        }
+    };
+    let memory = |g: &Gpu| -> R<(usize, usize)> {
+        let (mut total, mut free) = plan::card(g);
+        if let Some(mib) = o.vram {
+            free = mib * MIB;
+            total = total.max(free);
+        }
+        if total == 0 {
+            return Err(format!("{} does not say how much video memory is free: --vram <MiB> names it", g.name));
+        }
+        Ok((total, free.saturating_sub(g.extra())))
+    };
+    let (mut total, mut free) = memory(g)?;
+    // What is not on this machine yet is brought now, and the clock does not count it.
+    let t_fetch = Instant::now();
+    let mut sure = o.plan;
+    let mut weights_path = match args::find_weights(o.weights.as_deref())? {
+        Some(p) => p,
+        None if fetch::allowed() => PathBuf::new(),
+        None => needs::weights(o.weights.as_deref(), o.yes)?, // says how to get them by hand
+    };
+    let absent = weights_path.as_os_str().is_empty();
+    let mut w = if absent { Weights::unseen()? } else { Weights::open(&weights_path)? };
+    if o.plan && absent {
+        say(&format!("a run would first download {}", needs::weights_would()));
     }
-    if total == 0 {
-        return Err(format!("{} does not say how much video memory is free: --vram <MiB> names it", g.name));
+    // ffmpeg before the rest: nothing can be said of a video without it.
+    let tools = match &clips[..] {
+        [] => None,
+        _ => Some(match video::found()? {
+            Some(t) => t,
+            None => {
+                before_ffmpeg(&w, o, &paths, free.saturating_sub(plan::headroom(total)))?;
+                if o.plan {
+                    return Err(match needs::ffmpeg_would() {
+                        Ok(what) => format!("a run would first download {what}; a plan needs it to read the video's header (vloopmap --fetch brings it)"),
+                        Err(e) => format!("a video is read through ffmpeg, which is not here: {e}"),
+                    });
+                }
+                video::tools(o.yes)?
+            }
+        }),
+    };
+    if let (Some(v), false, false) = (&vmask, networked, o.plan) {
+        ahead(o, g, &mut sure)?;
+        near::bring_network(v)?;
     }
-    free = free.saturating_sub(g.extra());
+    if absent && !o.plan {
+        ahead(o, g, &mut sure)?;
+        weights_path = needs::weights(o.weights.as_deref(), o.yes)?;
+        w = Weights::open(&weights_path)?;
+    }
+    // A sibling that is nowhere is fetched, by a run that can go ahead.
+    let want = |name: &str, asked: Option<bool>, g: &mut Gpu, sure: &mut bool| -> R<Option<PathBuf>> {
+        if asked != Some(false) && near::find(name)?.is_none() && siblings::would(name).is_ok() {
+            ahead(o, g, sure)?;
+        }
+        near::want(name, asked, o.plan)
+    };
+    // The siblings, each used where the photos call for it (near.rs). What they write goes to `work`.
+    // vfold, which few sets need, is fetched where that is known; a VFOLD that names nothing is said now.
+    if o.fold != Some(0) {
+        near::find("vfold")?;
+    }
+    let vsky = want("vsky", o.sky, g, &mut sure)?;
+    // Photos exposed alike leave vppisp nothing to do: not worth a download.
+    let idle = o.ppisp.is_none() && clips.is_empty() && near::find("vppisp")?.is_none() && near::alike(&paths);
+    let vppisp = if idle { None } else { want("vppisp", o.ppisp, g, &mut sure)? };
+    if sure && !o.plan {
+        (total, free) = memory(g)?; // other programs did not wait for the downloads
+    }
+    t_all += t_fetch.elapsed();
     let limit = plan::pass_limit(budget);
     if !o.quiet {
         say(&format!("vloopmap {} - LoopMap on {}", env!("CARGO_PKG_VERSION"), g.name));
@@ -222,9 +320,8 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     let mut filmed = String::from("no");
     // A plan decodes nothing: the frames it counts have a size and no file yet.
     let mut unwritten: Option<Vec<(u32, u32)>> = None;
-    if !clips.is_empty() {
-        let tools = video::tools()?;
-        let heads = clips.iter().map(|c| video::probe(&tools, c)).collect::<R<Vec<_>>>()?;
+    if let Some(tools) = &tools {
+        let heads = clips.iter().map(|c| video::probe(tools, c)).collect::<R<Vec<_>>>()?;
         let (cw, ch) = heads[0].shown();
         let (h0, w0) = img::size(ch as usize, cw as usize, plan::SIZES[0]);
         let count = o.frames.unwrap_or_else(|| plan::quick_count(h0, w0, g.speed, limit).saturating_sub(paths.len())).max(2);
@@ -254,7 +351,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
             filmed = "planned".into();
             made
         } else {
-            let taken = video::take(&tools, &heads, &dir, count, o.frames.is_some(), o.step, !o.no_thin)?;
+            let taken = video::take(tools, &heads, &dir, count, o.frames.is_some(), o.step, !o.no_thin)?;
             filmed = taken.note;
             taken.frames
         };
@@ -284,12 +381,15 @@ pub fn run(o: &Opts) -> R<PathBuf> {
         Input::Dir(d) if clips.is_empty() => Some(d.as_path()),
         _ => None,
     };
-    if let (Some(vfold), true, None) = (&vfold, whole, o.size) {
+    if let (true, true, None) = (o.fold != Some(0), whole, o.size) {
         let (all, (sh, sw)) = (paths.len(), (sv.shape.1 as usize, sv.shape.0 as usize));
         let (h0, w0) = img::size(sh, sw, plan::SIZES[0]);
         let keep = o.fold.unwrap_or_else(|| plan::quick_count(h0, w0, g.speed, limit));
         let small = plan::quick_size(all, sh, sw, g.speed, limit);
-        if all > keep && (o.fold.is_some() || small < plan::FOLD_BELOW) {
+        let t_fetch = Instant::now();
+        let vfold = if all > keep && (o.fold.is_some() || small < plan::FOLD_BELOW) { want("vfold", o.fold.map(|_| true), g, &mut sure)? } else { None };
+        t_all += t_fetch.elapsed();
+        if let Some(vfold) = &vfold {
             say(&format!(
                 "{all} photos would be worked at {small} to keep a pass under {limit:.0} s: vfold picks the {keep} that cover the set, for the full size (--no-fold works them all)"
             ));
@@ -301,7 +401,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
                 }
             } else {
                 std::fs::create_dir_all(&work).map_err(|e| format!("cannot make {}: {}", work.display(), fsx::explain(&e)))?;
-                match near::fold(vfold, folder, &paths, keep, budget.map(plan::fold_most), &work) {
+                match near::fold(vfold, folder, &paths, keep, budget.map(|b| plan::fold_most(b, siblings::on_cpu(vfold))), &work) {
                     Ok(picked) => paths = picked,
                     Err(e) => say(&format!("vfold did not do it ({e}): working them all")),
                 }
@@ -407,7 +507,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
                     "it stops when the result settles or the passes stop converging, usually after 4 to 8, at most {passes}{}",
                     budget.map_or(String::new(), |b| {
                         // Three passes are run whatever the clock says: what they and the steps around them come to.
-                        let least = t_all.elapsed().as_secs_f64() + geom.f as f64 * (if vsky.is_some() { 0.3 } else { 0.05 } + if vmask.is_some() { 0.25 } else { 0.0 }) + 3.0 * est + plan::after_passes(geom.f, vppisp.is_some());
+                        let least = t_all.elapsed().as_secs_f64() + geom.f as f64 * (vsky.as_deref().map_or(0.05, |v| plan::sky_seconds(siblings::on_cpu(v))) + if vmask.is_some() { 0.25 } else { 0.0 }) + 3.0 * est + plan::after_passes(geom.f, vppisp.is_some());
                         if least > b {
                             format!("; three passes and the steps around them take about {:.0} minutes here, more than the {:.0} asked for (fewer photos or a smaller --size keep to it)", least / 60.0, b / 60.0)
                         } else {
@@ -425,6 +525,9 @@ pub fn run(o: &Opts) -> R<PathBuf> {
         if tool.is_some() {
             say(&format!("{does} ({without})"));
         }
+        if tool.as_deref().is_some_and(siblings::on_cpu) {
+            say(&format!("  {}", siblings::ON_CPU));
+        }
     }
     // A full disk after the last pass would waste the whole run: say so now.
     let formats = post::parse_formats(o.formats.as_deref().unwrap_or("all"))?;
@@ -434,6 +537,8 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     // With people left out, so does a second cloud that still has them (near.rs, `even`).
     let prep = if vppisp.is_some() { output_bytes(0, &["colmap"], &paths).1 + if vmask.is_some() { 15 * (geom.f * geom.h * geom.w) as u64 } else { 0 } } else { 0 };
     let disk = plan::disk_free(&out_dir);
+    // Weights a plan did not find have to fit too, and stay where they are put.
+    let stay = if o.plan && absent { needs::weights_fit(&out_dir)? } else { 0 };
     say(&format!(
         "output: {} (about {}{}{}{})",
         out_dir.display(),
@@ -442,11 +547,12 @@ pub fn run(o: &Opts) -> R<PathBuf> {
         if prep > 0 { format!(", and up to {} more while it runs", gib(prep as usize)) } else { String::new() },
         disk.map_or(String::new(), |d| format!("; {} free there", gib(d as usize)))
     ));
-    if disk.is_some_and(|d| clouds + copies + prep > d) {
+    if disk.is_some_and(|d| clouds + copies + prep + stay > d) {
         let bare = output_bytes(points, &[], &paths).0;
         return Err(format!(
-            "not enough disk: the output needs about {} and {} are free where {} would go. Another place (-o), or fewer exports (-f; -f none writes {}){}",
+            "not enough disk: the output needs about {}{} and {} are free where {} would go. Another place (-o), or fewer exports (-f; -f none writes {}){}",
             gib((clouds + copies + prep) as usize),
+            if stay > 0 { format!(", the weights {},", gib(stay as usize)) } else { String::new() },
             gib(disk.unwrap() as usize),
             out_dir.display(),
             gib(bare as usize),
@@ -491,11 +597,11 @@ pub fn run(o: &Opts) -> R<PathBuf> {
 
     let t0 = Instant::now();
     let x0 = g.alloc(geom.n() * D * 4)?;
-    model::encode(&mut g, &mut w, geom, &sv.turned, x0.ptr, p.chunk, p.cap, &mut |which| {
+    model::encode(g, &mut w, geom, &sv.turned, x0.ptr, p.chunk, p.cap, &mut |which| {
         let (h, wd) = dims[which[0]];
         Ok(img::planar(&rgb, which, h, wd))
     })?;
-    let mut lp = Loop::new(&mut g, &mut w, geom, &sv.turned, x0, p.cap)?;
+    let mut lp = Loop::new(g, &mut w, geom, &sv.turned, x0, p.cap)?;
     g.sync()?;
     say(&format!("encoder {:.1} s", t0.elapsed().as_secs_f64()));
 
@@ -504,7 +610,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     let mut why = format!("{passes} passes, as asked");
     for k in 1..=passes {
         let t0 = Instant::now();
-        let signal = lp.pass(&mut g)?;
+        let signal = lp.pass(g)?;
         g.sync()?;
         let dt = t0.elapsed().as_secs_f64();
         match signal {
@@ -539,10 +645,10 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     let done = lp.passes;
     let loop_s = t_loop.elapsed().as_secs_f64();
     say(&why);
-    let taps = lp.finish(&g);
+    let taps = lp.finish(g);
 
     let t0 = Instant::now();
-    let enc = heads::camera(&mut g, &mut w, geom, &taps)?;
+    let enc = heads::camera(g, &mut w, geom, &taps)?;
     let mut cams = out::cameras(&enc, &dims)?;
     // Square pixels and one focal length a lens setting, in pixels of the whole photo.
     let to_full: Vec<(f64, f64)> = (0..geom.f).map(|i| (sv.crops[i].w as f64 / dims[i].1 as f64, sv.crops[i].h as f64 / dims[i].0 as f64)).collect();
@@ -577,7 +683,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     let mut matched: Vec<Vec<u16>> = Vec::new();
     // The doubts of the people's pixels and their margin, for vppisp (near.rs, `even`).
     let mut theirs: Vec<Vec<u16>> = Vec::new();
-    heads::depth(&mut g, &mut w, geom, &sv.turned, &taps, &mut |f, d| {
+    heads::depth(g, &mut w, geom, &sv.turned, &taps, &mut |f, d| {
         let mut q = keep::doubts(d, dims[f].0, dims[f].1);
         let sky_at = |i: usize| sky.as_ref().is_some_and(|s| s[f][i]);
         if let (Some(people), true) = (&people, vppisp.is_some()) {

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum Json {
@@ -232,7 +233,25 @@ mod tests {
 
 /// One line of progress. Everything that is not the answer goes to stderr.
 pub fn say(msg: &str) {
-    eprintln!("[vloopmap] {msg}");
+    if !HUSHED.load(Ordering::Relaxed) {
+        eprintln!("[vloopmap] {msg}");
+    }
+}
+
+static HUSHED: AtomicBool = AtomicBool::new(false);
+
+/// While one of these is held, `say` says nothing.
+pub struct Hush;
+impl Hush {
+    pub fn new() -> Hush {
+        HUSHED.store(true, Ordering::Relaxed);
+        Hush
+    }
+}
+impl Drop for Hush {
+    fn drop(&mut self) {
+        HUSHED.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Room for `n` more, or a sentence instead of an abort when RAM is short.
