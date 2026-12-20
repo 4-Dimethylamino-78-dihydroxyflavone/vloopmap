@@ -29,7 +29,9 @@ mod post;
 mod refine;
 mod run;
 mod scan;
+mod trial;
 mod util;
+mod video;
 #[cfg(feature = "vulkan")]
 mod vk;
 mod weights;
@@ -55,6 +57,8 @@ fn go(argv: &[String]) -> Result<Option<String>, String> {
             parity::run(Path::new(&dir), &w, 8192, backend).map(|_| None)
         }
         Cmd::Up(dir, to) => level::again(Path::new(&dir), to.as_deref().map(Path::new)).map(|_| None),
+        Cmd::Frames(clip, table) => video::look(&clip, table.as_deref(), video::SHARP).map(|_| None),
+        Cmd::Trial(args) => trial::run(&args).map(|_| None),
         Cmd::Init(path) => {
             let p = args::cfg_path(path.as_deref()).ok_or("cannot tell where the executable is")?;
             if p.exists() {

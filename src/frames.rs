@@ -3,7 +3,8 @@
 //!
 //! A folder: jpg/jpeg/png directly inside it, sorted by name bytes, as the
 //! rest of the family does. A list: the order written, line 1 = reference
-//! camera, relative lines resolved against the list's own folder.
+//! camera, relative lines resolved against the list's own folder. A video
+//! stands in that order where it was named, and its frames take its place.
 
 use crate::scan::Input;
 use std::path::{Path, PathBuf};
@@ -13,11 +14,48 @@ pub fn is_image_name(a: &str) -> bool {
     l.ends_with(".jpg") || l.ends_with(".jpeg") || l.ends_with(".png")
 }
 
-pub fn resolve(input: &Input) -> Result<Vec<PathBuf>, String> {
+/// One thing a run was given to look at: a photo, or a video whose frames
+/// take its place in the order once they are picked (video.rs).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    Photo(PathBuf),
+    Clip(PathBuf),
+}
+
+fn by_name(p: PathBuf) -> Source {
+    if crate::video::is_video_name(&p.to_string_lossy()) {
+        Source::Clip(p)
+    } else {
+        Source::Photo(p)
+    }
+}
+
+/// A folder is its photos. One that holds none is its videos, where it has
+/// any: videos beside photos are most often what the photos came from.
+fn in_dir(dir: &Path) -> Result<Vec<Source>, String> {
+    let photos = from_dir(dir)?;
+    if photos.is_empty() {
+        return Ok(crate::scan::clips_in(dir).into_iter().map(Source::Clip).collect());
+    }
+    Ok(photos.into_iter().map(Source::Photo).collect())
+}
+
+pub fn resolve(input: &Input) -> Result<Vec<Source>, String> {
     match input {
-        Input::Dir(d) => from_dir(d),
-        Input::List(l) => from_list(l),
-        Input::Files(v) => Ok(v.clone()),
+        Input::Dir(d) => in_dir(d),
+        Input::List(l) => Ok(from_list(l)?.into_iter().map(by_name).collect()),
+        Input::Files(v) => Ok(v.iter().cloned().map(by_name).collect()),
+        Input::Many(v) => {
+            let mut all = Vec::new();
+            for p in v {
+                match crate::scan::kind(p)? {
+                    crate::scan::Kind::Dir => all.extend(in_dir(p)?),
+                    crate::scan::Kind::List => all.extend(from_list(p)?.into_iter().map(by_name)),
+                    _ => all.push(by_name(p.clone())),
+                }
+            }
+            Ok(all)
+        }
     }
 }
 
@@ -112,6 +150,28 @@ mod tests {
         let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("z.jpg\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
         std::fs::write(&l, utf16).unwrap();
         assert!(from_list(&l).unwrap_err().contains("UTF-16"));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn several_inputs_are_one_set_in_the_order_given() {
+        let d = fsx::test_dir("frames-many");
+        let (stills, clips) = (d.join("stills"), d.join("clips"));
+        std::fs::create_dir_all(&stills).unwrap();
+        std::fs::create_dir_all(&clips).unwrap();
+        for n in ["stills/b.jpg", "stills/a.jpg", "stills/also.mp4", "clips/two.mov", "clips/one.MP4", "walk.mp4", "list.txt"] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        std::fs::write(d.join("list.txt"), "stills/b.jpg\nwalk.mp4\n").unwrap();
+        let photo = |n: &str| Source::Photo(d.join(n));
+        let clip = |n: &str| Source::Clip(d.join(n));
+        // A folder of photos is its photos; a folder of videos alone is its videos.
+        assert_eq!(resolve(&Input::Dir(stills.clone())).unwrap(), vec![photo("stills/a.jpg"), photo("stills/b.jpg")]);
+        assert_eq!(resolve(&Input::Dir(clips.clone())).unwrap(), vec![clip("clips/one.MP4"), clip("clips/two.mov")]);
+        // A list may name videos among its photos.
+        assert_eq!(resolve(&Input::List(d.join("list.txt"))).unwrap(), vec![photo("stills/b.jpg"), clip("walk.mp4")]);
+        let many = Input::Many(vec![d.join("walk.mp4"), stills, clips]);
+        assert_eq!(resolve(&many).unwrap(), vec![clip("walk.mp4"), photo("stills/a.jpg"), photo("stills/b.jpg"), clip("clips/one.MP4"), clip("clips/two.mov")]);
         let _ = std::fs::remove_dir_all(d);
     }
 

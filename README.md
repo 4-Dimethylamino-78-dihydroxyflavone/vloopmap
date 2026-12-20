@@ -5,10 +5,13 @@ Photos in, point cloud and camera poses out. `vloopmap` is Meta's [LoopMap](http
 ```
 vloopmap C:\Photos\scene                 ->  C:\Photos\scene_out_loopmap
 vloopmap C:\Photos\scene\vfold-60.txt    ->  C:\Photos\scene_vfold-60_out_loopmap
+vloopmap C:\Photos\walk.mp4              ->  C:\Photos\walk_out_loopmap, from frames of the video
+vloopmap C:\Photos\scene walk.mp4 -o D:\out   ->  the photos and the video as one set
 vloopmap C:\Photos\scene D:\out -s 384   ->  work at 384 px on the long side
 vloopmap C:\Photos\scene -f colmap,glb  ->  only these exports beside the cloud and the poses
+vloopmap C:\Photos\scene --people        ->  the people vmask finds stay out of the points
 vloopmap C:\Photos\scene --plan          ->  say what would run, run nothing
-vloopmap C:\Photos\scene --no-fold --no-sky --no-ppisp   ->  the model alone, on every photo
+vloopmap C:\Photos\scene --no-fold --no-sky --no-people --no-ppisp   ->  the model alone, on every photo
 vloopmap --convert model.safetensors     ->  make the weight file, once
 ```
 
@@ -25,15 +28,16 @@ vloopmap --convert model.safetensors     ->  make the weight file, once
 
 **Thirty minutes.** A run is held inside `--minutes` (default 30; 0 is no limit). A folder of thousands is thinned evenly before `vfold` reads it, the working size is chosen so that a pass takes at most a ninth of the budget (and never over a minute), and the passes end when another would not fit. Three passes are always run, so a small `--minutes` on a large set can be overrun (asked for 6 minutes on a set whose three passes and sibling steps take 9, the run took 9): the plan says so before anything is computed.
 
-Three sibling tools are used on the way when they are found (beside `vloopmap`, in a source checkout next to it, on `PATH`, or where `VFOLD`, `VSKY`, `VPPISP` point), each only where the photos call for it. None is needed: without them the six steps above are the whole run.
+Three sibling tools are used on the way when they are found (beside `vloopmap`, in a source checkout next to it, on `PATH`, or where `VFOLD`, `VSKY`, `VPPISP` point), each only where the photos call for it, and a fourth, `vmask` (`VMASK`), only when asked for. None is needed: without them the six steps above are the whole run.
 
-- **vfold**, before step 1, for a folder so large that keeping a pass under a minute would mean working under 384 px: it picks the views that cover the set (as many as stay quick at 512, about 173 for 3:2 photos) and those are worked at the full size. `--fold N` names the number, `--no-fold` works every photo.
+- **vfold**, before step 1, for a set so large that keeping a pass under a minute would mean working under 384 px: it picks the views that cover the set (as many as stay quick at 512, about 173 for 3:2 photos) and those are worked at the full size. That goes for a folder, for several inputs given as one set, and for the frames of a video; photos named one by one or in a list are worked as named. `--fold N` names the number, `--no-fold` works every photo.
 - **vsky**, before step 3: it finds the sky in each photo, and those pixels never become points. The model still sees the photos as they were shot; nothing is painted out. Under half a percent of sky, the step does nothing.
+- **vmask**, before step 3, only with `--people` (or `people = on`): it finds the people in each photo and the bags they carry (a backpack, handbag or suitcase standing alone goes too), and those pixels, with a margin of 2 percent of the photo's long side around them (`--people-margin`), never become points. No match starts from the people themselves when the cameras are refined, but the margin is still matched: what stands beside somebody can be all that ties a few photos to the rest. It is not run unasked because people may be what was photographed, and because a statue can pass for one. As with the sky, the model still sees the photos as they were shot, and `colmap/images` holds them with the people in: a splat trained on them will have the people in it unless the trainer is given masks. `--keep-prep` keeps vmask's, full size and without the margin, in `prep/people` (white is keep, black is person). It looks at each photo four ways up, about a quarter of a second a photo. It takes what `vmask` is only 0.08 sure of (`--people-conf`), where `vmask` alone asks for 0.25: on 23 photos of a car with its owner walking round it, 0.25 left a jacket carried over an arm in the cloud (a backpack stayed in too, until bags were asked for as classes of their own). The price is that more is masked that is no person, and more statues and pictures of people in a gallery. It still misses some, and reflections of people are found in some photos and not in others. `vppisp` is still told where they stood, so that it does not read their clothes as the colour of what is behind them.
 - **vppisp**, after step 5: it fits exposure and colour per photo on the cameras and points just made, and the cloud takes its colours from the evened photos. The geometry is not run again. The COLMAP model and `transforms.json` refer to the evened photos (never to masked ones). Left out when EXIF says every photo was shot at one exposure; `--ppisp` does it anyway.
 
 **The cameras are refined** before the points are made ([src/refine.rs](src/refine.rs); `--no-refine` or `refine = off` leaves them as the model gave them). The model's poses are right to a pixel or two of its working size, which is ten to twenty pixels of the photo; a splat trainer wants better. No feature detector is used and nothing outside the executable. The model's own depth says where a corner of one photo lands in another and how its surroundings are turned and scaled there, so the patch is drawn as the other photo would show it and looked for by correlation near that place. Those matches go into a bundle adjustment, twice, over the poses, the points, and for each lens setting a focal scale, two radial distortion terms and how far the lens looks off the middle of the sensor. That last one mattered most: with the principal point pinned to the image centre, a phone's cameras stayed 10 px out however good the matches. Each point is held near the depth the model gave it, or a long row of photos stretches and bends. A photo with too few matches keeps its pose; if the adjustment does not improve on the model the cameras are left alone and the run says so.
 
-A sibling that fails costs its own step and a line saying so, not the run. `--sky` or `--ppisp` typed with the tool missing is an error before anything runs. What they write goes to `<output>/prep` and is removed after a good run (`--keep-prep` keeps it).
+A sibling that fails costs its own step and a line saying so, not the run. `--sky`, `--people` or `--ppisp` typed with the tool missing is an error before anything runs, and so is `--people` when `vmask` has no `yolo26x-seg.onnx` (it ships without: its README says where to get it and where it goes). What they write goes to `<output>/prep` and is removed after a good run (`--keep-prep` keeps it).
 
 ## The weights
 
@@ -184,7 +188,7 @@ Not tested: any card but this one, AMD's and Intel's drivers, Linux, and the DX1
 
 `vloopmap` needs none of these and none of them needs it. They meet only through files and command lines.
 
-- **vfold, vsky, vppisp** are run by `vloopmap` itself when they are there (see [What it does](#what-it-does)). A list `vfold` wrote is taken as it is; a video is refused with a pointer to `vfold`.
+- **vfold, vsky, vppisp** are run by `vloopmap` itself when they are there (see [What it does](#what-it-does)). A list `vfold` wrote is taken as it is. A video is not handed to `vfold`: `vloopmap` takes the frames itself, by how far the picture has moved ([Video](#video)), and `vfold` sees them only if there are still too many.
 - **By hand**: `vsky --strip`, `vsky --cull` and `vppisp --recon` read `poses.json` and `scene.ply` and assume DVLT's geometry (a 14-pixel grid, one frame size for the whole set). On a `vloopmap` folder that is within 4 pixels of 512 when every photo is held the same way, and off by about a quarter of the frame (82 of 341 pixels, measured) when upright and wide photos are mixed. The default run hands `vppisp` cameras rewritten for its arithmetic ([src/near.rs](src/near.rs), `for_vppisp`), so let `vloopmap` drive them.
 - **Trainers and viewers**: the COLMAP model, `transforms.json`, glb and las come from `vloopmap` itself (see [What it writes](#what-it-writes)). The files are named and laid out as `vdvlt` names them, so whatever reads a `vdvlt` output folder reads this one.
 - **Not an engine of vdvlt.** `vdvlt` drives DVLT and does not know `vloopmap`; that is on purpose. The flags happen to be the ones vdvlt's `docs/BACKEND.md` lists (`-b -w -o -c -s -k` and a frame list), so the two tools are typed the same way.
@@ -199,6 +203,7 @@ Always:
 | `poses.json` | per photo: camera-to-world 4x4 and intrinsics 3x3 at the working size, OpenCV axes |
 | `frames.txt` | the photos, in the order of `poses.json` |
 | `run.txt` | what was run and how it went |
+| `frames/`, `frames/frames.tsv` | from a video only: the frames taken, as jpg at the video's own size, and a table of them ([Video](#video)) |
 
 And, unless `-f` says otherwise (`-f none`, or a list such as `-f colmap,glb`), with the scene turned so that up is up:
 
@@ -245,6 +250,83 @@ Meta's loader refuses a set that mixes shapes or ways of holding the camera, so 
 
 **No two photos are taken to share a lens until they show it.** The run reads each photo's EXIF for the camera's make and model, the lens where it is named, and the focal length, and prints what it found, a line a camera. Photos are one camera when they have one size and one name. Within a camera, the model's own estimate of each photo's field of view checks the tags: a camera has one number of pixels to the millimetre whatever the zoom, so a photo whose estimate is more than a quarter off what its tag makes it is not believed (a converter lens screwed on the front changes the view and not the tag). Believed photos of one focal length are one lens setting, with one focal length in pixels and, when the cameras are refined, one distortion and one principal point. A photo with no tag to believe joins the setting its estimate is within 5% of; the rest share their median when they agree to 5%, and otherwise stand alone. Two cameras of the same resolution are two lenses; so are two zoom settings of one camera.
 
+## Video
+
+A video is an input like a photo. It can be named alone, among photos, or in a list, and a folder that holds videos and no photos is its videos. In a folder that holds both, the photos are the input and the run says the videos were left alone: name a video to have it worked. `ffmpeg` and `ffprobe` do the decoding and have to be beside `vloopmap` or on `PATH` (or `FFMPEG` names the first); nothing is linked in.
+
+```
+vloopmap walk.mp4                 ->  walk_out_loopmap beside the video
+vloopmap walk.mp4 --frames 90     ->  about 90 frames of it
+vloopmap walk.mp4 --move 0.15     ->  a frame each time the picture has moved 15 percent of the frame
+vloopmap walk.mp4 --no-thin       ->  close passes and turns on the spot taken like the rest
+vloopmap frames walk.mp4          ->  look at the video and say what each step would take; run nothing
+```
+
+**Frames are taken by how far the picture has moved, not by the clock.** Every frame is decoded once, small (640 px on the long side, grey), and two things are measured: how sharp it is (the variance of its Laplacian), and where the picture has got to since the first frame. For the second a grid of 6 by 4 blocks is followed from frame to frame, and the movement between two frames is the median over the blocks of how far each one's picture went. A person walking through moves only the blocks they cross, and a shaking hand cancels, since each block's path is added up as a vector. One frame is then taken each time the picture has moved a step, and of the frames within half a step either way of that, the sharpest. A camera that waits gives one frame for the wait; a quick turn gives several a second.
+
+A frame rate is the wrong thing to set, because one step is a different rate from one second to the next. On a hand-held phone clip of 65 s, a step of a tenth of the frame took 206 frames: 1.4 a second where the camera was slow and 10 a second where it was quick. `vloopmap frames <video>` prints that for a video, step by step, and runs nothing.
+
+**How many.** As many as keep a pass under a minute at 512 px (about 200 for a 16:9 video), less the photos given with it. The step that gives that many is found and held between 0.05 and 0.3 of the frame. A short clip so gives fewer frames, since frames closer together than that show the model nothing new; a long one gives more, which are then worked smaller or thinned by `vfold`, as a large folder is. `--frames N` is met whatever step it takes. `--move x` names the step and takes what that gives.
+
+**Where the picture slides by as one piece.** The same blocks say a second thing: how far the parts of the picture move against each other, as a share of how far the whole of it moves. Near things passing far ones is what a camera's place is found from. On a walk past things at different distances that share is 0.2 to 0.7. Where a flat side fills the frame, or the camera turns where it stands, it is under 0.15, and for the same walking the picture then runs past several times as fast: taken by movement alone such a stretch gets most of the frames and shows the model least. So under a share of 0.25 the step is widened by the cube of the shortfall (half the share, eight times the step), up to one whole frame, where each frame still begins about where the one before ended. A clip is thinned against its own best tenth, so one that is flat from end to end, a field from the air, is taken as it was. Blocks too plain to follow (a bare wall) are left out of the share, and where too few are left, or the camera stands still, nothing is changed. `--no-thin` takes every stretch alike. `vloopmap frames <video>` prints the share by tenths of the clip, with the frames each tenth gives and what it would give untouched.
+
+**A video in which nothing moves** (a tripod, a turntable) has no step to go by and is taken by the clock: the sharpest frame of each stretch, two a second at most. The model needs the camera to move, so little can be expected of such a clip.
+
+**The frames** are written at the video's own size, upright, to `<output>/frames/` as `<video>_<frame>.jpg` (frames count from 0), with `frames.tsv` beside them: photo, video, frame, seconds, sharpness, how far the picture moved since the frame before, how far its parts moved against each other as a share of that, and how many times the step the frame stands from its neighbours. No frame is dropped for being blurred, so a trainer that wants only sharp ones can cut on that column. Each frame is cut by seeking, and is byte for byte the frame a decode from the start gives: checked on 1080p60 H.264, on 4K HEVC, and on a phone's variable-rate clip stored a quarter turn round.
+
+**Several inputs** are one set, in the order given, when `-o` names the output: `vloopmap scene walk.mp4 more.txt -o out`. A video's frames stand where the video was named. Without `-o`, two paths are input and output as before, and a second folder that holds photos or videos is refused with a pointer to `-o`, not written into.
+
+**What was measured, and what it settled.** Six clips from three cameras: 1080p at 30 and at 60 frames a second (H.264), 4K at 30 (HEVC) of 84 s, 163 s and 610 s, and a phone's upright variable-rate clip. Two of them have cameras from another tool's COLMAP model to mark against (244 of 4896 frames of a walk round a parked van; 852 of 8670 frames of a hand-held clip round a table of gear). The trials are in the executable, `vloopmap trial` ([src/trial.rs](src/trial.rs)). A run of the same frames in the same order gives the same cameras; in another order it does not. One set of 40 frames of the van listed eleven ways (another frame first, or the rest turned about) gave medians from 0.46 to 0.90 percent and nine-tenths marks from 1.4 to 2.3; one of 60 of the table listed five ways, 0.44 to 0.60 and 1.8 to 2.1. The frame listed first decides whether the loop settles (it did in eight of the eleven), and a loop that settled gave cameras no better than one that did not. So nothing is done about which frame comes first, and differences under about half a percent below mean nothing.
+
+*How to tell a sharp frame.* Of every stretch of the clip, one frame is picked by a rule, and its sharpness at the clip's full size is set against the best frame's in that stretch (the mean over the 60p clip):
+
+| The frame picked | of 0.25 s | of 0.5 s | of 1 s |
+|---|---|---|---|
+| sharpest when measured at 320 px | 0.94 | 0.93 | 0.93 |
+| sharpest when measured at 640 px | 0.97 | 0.97 | 0.97 |
+| sharpest when measured at 960 px | 0.98 | 0.97 | 0.98 |
+| the one where the picture moves least | 0.76 | 0.72 | 0.65 |
+| the middle one | 0.70 | 0.64 | 0.59 |
+
+So 640 px is enough, and how still the camera is says little about how sharp the frame is: sharpness is measured, not inferred from movement.
+
+*What blur costs.* On the van clip, with 16 of the reference's frames in every run to mark by: 44 frames taken as the sharpest within reach of each step put those cameras 0.46 percent off (of the spread of the reference's cameras) with 0.28 px left after refining; the least sharp within the same reach, 0.82 percent and 0.80 px. Blur costs accuracy and does not break the run. That is why no frame is dropped for it: the tool that made the reference drops blurred frames, and its model has holes of a second and more exactly where the camera moved fastest.
+
+*Movement or the clock.* Both rules were made to choose among the reference's own frames, so that every camera could be marked exactly. Centre off in percent of the spread, heading off in degrees, median and nine-tenths mark:
+
+| Clip | Frames taken | Rule | Centre | Heading |
+|---|---|---|---|---|
+| van | 24 | clock | 0.32, 2.15 | 0.35, 0.97 |
+| van | 24 | movement (a step of 0.67) | 0.92, 2.83 | 0.54, 1.11 |
+| van | 24 | movement for 48, `vfold` keeps 24 | 0.89, 1.69 | 0.48, 0.67 |
+| van | 39 | clock | 0.36, 1.08 | 0.27, 0.76 |
+| van | 40 | movement (0.40) | 0.46, 1.77 | 0.36, 1.03 |
+| table | 48 | clock | 0.45, 2.46 | 0.49, 1.89 |
+| table | 60 | movement | 0.44, 1.90 | 0.61, 2.24 |
+| table | 60 | movement for 120, `vfold` keeps 60 | 0.43, 1.40 | 0.53, 0.90 |
+| table | 71 | clock | 0.47, 2.83 | 0.55, 1.27 |
+| table | 100 | movement | 0.36, 1.30 | 0.47, 0.85 |
+
+Where the camera moves slowly, which is all a reference without the blurred frames can test, the two are level. They differ where it cannot: `vloopmap frames` on three of the clips says that the frames of a step of 0.2 are never over 0.30 of the frame apart where the picture has depth in it, while as many at a fixed rate would be up to 0.60, 0.89 and 1.97 apart. At 1.97 two neighbours share no picture. That bound, and a count that follows the length of the walk and not of the recording, are what movement is the default for.
+
+Left out of the table: two of the reference's cameras on the van, which it has on the far side (the two sides carry the same lettering; the frames and this tool's cameras both show a smooth slide along one side), and three stretches of the table clip, about a fifth of its cameras, where runs and reference are 14 to 260 percent apart whatever the rule: a close pass straight down over the gear with the camera rolling, a sweep under the table, and the last seconds. Which of the two is right there was not settled. A lone camera on the van that is 20 percent off in four of the five runs is left in. No rule for taking frames mends a stretch the model cannot tie to the rest.
+
+*The bounds.* The step that gives about 200 frames came out at 0.1 to 0.3 of the frame on the five clips under three minutes and about 0.45 on the ten-minute one, while the rate it stands for varied about tenfold inside every clip (0.6 to 6 frames a second in one, 1.4 to 10 in another). At a step of 0.05 the quick stretches of four of the six already take every frame recorded, so nothing smaller can be kept: that is the least. With the most at 0.3, no two neighbours are over 0.45 apart, or a whole frame where the picture slides by as one piece; cameras were within half a percent at 0.4 and within one percent at 0.67, and nothing wider was tried.
+
+**vfold and video.** `vfold` chooses by what the photos show and knows nothing of their order; a video's order is most of what there is to know, and following the picture costs one small decode and no model. So `vloopmap` thins a video in time itself, and `vfold` comes after, where it already did: when the frames (with any photos and other inputs) are more than a quick pass holds, or when `--fold N` asks. `vloopmap walk.mp4 --frames 400 --fold 200` is the recipe of the table's third and eighth rows, twice the frames by movement and `vfold` keeping half. It costs little (12 s for 120 frames) and in those two rows it had the smallest nine-tenths marks, so it was tried again as 16 pairs against movement alone, at 24 to 40 frames of the van and 48 to 80 of the table (`vloopmap trial pairs`). Its nine-tenths centre mark was the lower one in 9 of the 16 and 0.93 of movement's at the geometric mean; its median was lower in 11 and its residual after refining higher in 9. Pairs of one count share all their frames but one or two, so the six counts are the six that stand on their own, and those split three and three. That is no difference this many runs can show, and the two rows were chance: it stays an option and is not what a video gets by default.
+
+**Photos and a video of one subject.** Tried on one set: 23 photos of a parked van, 13 of them from the driver's seat, and an 83 s clip that walks once round it and then goes over it close up (wheels, panels, the number plate). The order does not matter: photos then clip, and clip then photos, gave cameras 0.6 percent of their spread apart at the median and 1.6 at nine tenths. The photos from the driver's seat came out inside the walk and the ones from outside on it.
+
+*Close passes.* Close up, the picture moves four times as fast as on the walk for the same walking. Taken by movement alone, the 38 s of close passes had three quarters of the frames and the 46 s of the walk 49 of 194. The loop then stopped at 1.5 after four passes, where the walk cut out by hand and given alone settled at 0.17 in six, and the walk and the photos stood 1.7 percent from that run's at the median and 3.5 at nine tenths. It is the share of close frames that does this, not their being there. The walk with 30 close frames among 201, a whole frame apart, settled at 0.17 and stood 0.4 and 2.1 percent from the walk alone, which is what another order of the same frames does; with 60 it stood 0.6 and 3.5 from it; with 123 the loop never settled. And the close frames stood where they stood in every mix: over five pairs of runs, 0.4 to 0.9 percent apart at the median and 1.2 to 3.9 at nine tenths.
+
+What tells a close pass from the walk was looked for in what the one small decode measures. Not how fast the picture moves: the walk reaches 0.84 of the frame a second and the close passes begin at 0.77. Not how plain the frames are: the 60 close frames with most detail did no better than 60 taken evenly. Not going back over the same picture: the close passes run straighter than the walk. Not the picture growing: that adds up without end on any walk forward. It is that the picture slides by as one piece: its parts moved against each other by 0.19 to 0.48 of the whole movement on the walk and by 0.08 to 0.17 close up, and per second about as far in both. With the step widened by that, the whole clip gives the walk 108 of 178 frames and the close passes 70, the loop settles (0.19 in eight passes), and the walk and the photos stand 0.7 percent from the hand-cut run at the median and 2.2 at nine tenths with none lost (both runs of the whole clip were worked at 448 px, the card being short of memory). The clip no longer has to be cut. A bundle adjustment of the same clip placed 325 of 326 frames of the walk and 7 of 22 of the close passes, so the close cameras had nothing to be checked against but each other. A later adjustment of the whole clip placed 84 frames of the close passes. Of the 23 that a run of the whole clip at default settings shares with it, 21 stand 0.3 to 3.2 percent from its cameras, 1.6 at the median, and the other two are in the eight seconds between the walk and the first close pass. That adjustment is no judge of the walk at one corner of the van: for a second it holds the camera still, then puts it on the far side, and two seconds later it is back where the run has it. Away from that corner the walk stands 1.2 percent from it at the median and 2.1 at nine tenths.
+
+*On other clips.* Flatness alone widens the step, wherever the flat stretch is and however fast it runs, so the rule also acts on clips with no close pass in them. On the two with reference cameras, 100 frames taken with it and 100 without were each run in several orders (four for the van, three for the table), with 16 and 24 of the reference's own frames among them to score. On the other walk round the van two fifths of the clip slides along its flat side: the cameras were 0.65 percent of their spread out on average with the rule and 1.10 without (medians 0.31 to 0.47 and 0.46 to 0.74), and the two that are worst without it, 2 to 9 percent out near the end of the clip, were under 2 in every order, though the frames next to them were much the same in both. A frame moved from a flat stretch to a deep one tightens the whole chain. On the table, where a tenth of the clip is flat, there was less to move and it cost a little: 0.69 on average against 0.58, and 1.4 to 1.9 at nine tenths against 0.95 to 1.4. Taking flat stretches by the clock instead, so that one which runs no faster than the rest is left alone, did less of both: 0.93 on the van and 0.76 on the table, and on the clip with the close passes a walk of 90 frames in 178 whose loop did not settle, with cameras 0.7 and 2.0 percent from the hand-cut run all the same. (One frame can undo a camera in such a trial: a frame the rule took a quarter of a second after the last scored one, almost the same picture, put that camera 2 to 29 percent out in every run that had it. The figures here are of runs without it; `skip:A-B` leaves a frame out.)
+
+**Time.** Looking at every frame: 23 s for the 145 s of 1080p at 60 frames a second, 9 s for 115 s of 1080p at 30, 39 s for 84 s of 4K HEVC (decoded on the card through Direct3D 11 on Windows, in software where that fails). The ten minutes of 4K took 395 s with the card busy with other work. Writing the frames takes about 0.15 s each: 20 s for 140 frames of 1080p.
+
+**Not done for video.** A 360 camera's .insv is refused with a pointer to exporting an equirectangular mp4; a video twice as wide as it is high is taken for panoramas like a photo of that shape, and none has been tried. A zoom that changes inside a clip, HDR (10-bit) video and anything over 4K have not been tried. Frames have no EXIF, so the lens is the model's own estimate. A camera that rolls right over or dives under a table is taken frame by frame like any other, and may come out wrong as above.
+
 ## Fisheye
 
 A circular fisheye (a disc of light in a black frame: the TG-7 with the FCON-T02, a phone clip-on, one lens of a 360 camera) is found by its frame: the corners are black in every photo and the edge of the light is a circle, which may be wider than the frame and cut off by its sides. The model was trained on ordinary lenses and reads such a photo as a view some 100 degrees wide, and what it builds from that is bent. Three things are done about it, none of which needs the lens to be named.
@@ -269,7 +351,7 @@ What is written is the faces: `colmap/` and the other files list six ordinary ca
 
 Measured: three panoramas of a hall, 18 faces, 68 s. Matches 2.6 px out before the refinement and 0.7 after; the six centres of each panorama are one point and its faces stand at 90.000 degrees; the cloud seen from above is a room with straight walls and its round table drawn once. Three is all there was: no larger set and no reference cameras yet.
 
-**What this does not do.** Whoever holds the camera is in every panorama, in a different place each time, and is not masked. A 360 camera's video (.insv) and its unstitched pair of fisheyes are not read: stitch them first, or give the frames of one lens as a fisheye set. vfold picks among panoramas, not faces, so a large set is six times as many views as it counts.
+**What this does not do.** Whoever holds the camera is in every panorama, in a different place each time, and is left in unless `--people` is given; how well that finds someone seen from straight above, cut by the edges of the faces, has not been measured. The margin around them is a percentage of a face, a quarter of the panorama's width, and does not carry over from one face to the next. A 360 camera's video (.insv) and its unstitched pair of fisheyes are not read: stitch them first, or give the frames of one lens as a fisheye set. vfold picks among panoramas, not faces, so a large set is six times as many views as it counts.
 
 ## Which points are kept
 
@@ -281,6 +363,7 @@ LoopMap gives a depth for every pixel and no confidence. `-c` (default 0.03) lea
 - **Tested on Windows 10 with one card**, an RTX 4060 Ti. The code for Linux is there (the driver library name, free RAM) and has never been run.
 - **The largest set run is 239 photos** in one piece; 1707 by way of `vfold`. Sets of 479 and 882 photos have been planned, not run whole.
 - **Photos of another shape lose their edges.** See [Mixed sets](#mixed-sets).
+- **Video has been run on six clips from three cameras**, two of them against another tool's cameras. On one of those, about a fifth of the cameras (a close pass straight down, a sweep under a table) came out 14 to 260 percent from the reference's whatever frames were taken. See [Video](#video).
 - **`-c` is not DVLT's `-c`.** There it is a confidence threshold. Here it is the fraction of points left out, so `-c 0.3` drops 30 percent.
 - **EXIF rotation is read from JPEG only**, not PNG. CMYK JPEGs are converted but that path has not been tested on a real file.
 - **Intrinsics** are the model's field of view, one per photo, with the principal point at the image centre. `poses.json` has them at the working size; the COLMAP model and `transforms.json` have them at each photo's full size.
@@ -297,15 +380,16 @@ LoopMap gives a depth for every pixel and no confidence. `-c` (default 0.03) lea
 
 - No `--fetch`: the program downloads nothing, the weights included.
 - No xyz, pcd or npz export. `vdvlt --post <output folder> -f xyz,pcd,npz` writes them from a finished run.
-- Sky removal and colour correction are not built in: they are `vsky` and `vppisp`, run when present. Without `vsky` the sky becomes points.
+- Sky removal, people removal and colour correction are not built in: they are `vsky`, `vmask` (with `--people`) and `vppisp`, run when present. Without `vsky` the sky becomes points.
+- The masks are not handed on in the COLMAP folder or `transforms.json`.
 - The heads run on a plain fp32 matrix product, 14 times slower per multiply-add than the bf16 one. They are a tenth to a quarter of a run. A tensor-core version would need its own accuracy check.
 - Nothing is offloaded to RAM beyond that. A set whose stream does not fit the card at 256 px is refused, not paged.
 - No stitching of several runs into one scene.
-- No masking of the photographer in panoramas, no 360 video, no lens past a hemisphere: see Fisheye and Panoramas.
+- No 360 video, no lens past a hemisphere: see Fisheye and Panoramas.
 
 ## Status
 
-Early. The model itself is checked stage by stage against Meta's code and the checks are in the executable (`check`, `parity`), on CUDA and on Vulkan. The tool around it has been run on a dozen sets of 10 to 239 photos (phone, compact, full-frame, drone; mixed orientations and zooms), on one machine.
+Early. The model itself is checked stage by stage against Meta's code and the checks are in the executable (`check`, `parity`), on CUDA and on Vulkan. The tool around it has been run on a dozen sets of 10 to 239 photos (phone, compact, full-frame, drone; mixed orientations and zooms) and on six videos, on one machine.
 
 ## Build
 
@@ -320,6 +404,6 @@ cargo build --release --features vulkan     the build with the Vulkan backend as
 
 ## Licence
 
-`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. The converted weights in the releases are Meta's weights in another layout and come under that licence too. This is not the Apache licence the rest of the family uses. [NOTICE](NOTICE) says what came from where.
+`vloopmap` re-implements LoopMap's model code and reads LoopMap's weights, so it is a derivative of both and is made available only under the [FAIR Noncommercial Research License](LICENSE), the licence LoopMap carries: noncommercial research use, for the program and for what it produces, and redistribution only under the same licence with a copy of it. The converted weights in the releases are Meta's weights in another layout and come under that licence too. This is not the Apache licence most of the family uses. `vmask` and the network it runs are AGPL-3.0: `vloopmap` starts it as a program of its own and carries nothing of it. [NOTICE](NOTICE) says what came from where.
 
 LoopMap: Linfei Pan and others, "Structure-from-Motion by Looping a Feedforward Transformer", 2026. If you publish work that used `vloopmap`, cite LoopMap.

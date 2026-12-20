@@ -272,7 +272,9 @@ pub struct Job<'a> {
     pub dims: &'a [(usize, usize)],
     pub depths: &'a [Vec<f32>],
     pub doubts: &'a [Vec<u16>],
-    /// Pixels whose doubt is under this become points; only those are matched.
+    /// Only pixels whose doubt is under this are matched. With people left out,
+    /// `doubts` is not the cloud's: the margin around them is matched and makes
+    /// no points (run.rs).
     pub limit: u32,
     /// The lens setting of each photo (`settle`).
     pub groups: &'a [usize],

@@ -2,15 +2,17 @@
 //! not need a parser crate.
 
 use crate::frames::is_image_name;
+use crate::video::is_video_name;
 use std::path::{Path, PathBuf};
 
 pub const HELP: &str = "\
 vloopmap - photos in, point cloud and camera poses out (LoopMap, natively on an NVIDIA card)
 
 USAGE
-  vloopmap <folder | list.txt | image...> [output]
+  vloopmap <folder | list.txt | image... | video...> [output]
+  vloopmap <folder | list.txt | image | video>... -o <output>   several inputs, one set
   vloopmap --convert <model.safetensors> [weights.loopmap]   make the weight file, once
-  vloopmap --plan <folder | list.txt | image...>             say what would run and exit
+  vloopmap --plan <input...>                                 say what would run and exit
 
 OPTIONS
   -o, --out <dir>         output folder (default: beside the input, <input>_out_loopmap)
@@ -26,13 +28,42 @@ OPTIONS
                           (default 0.03; 0 keeps every pixel)
   -f, --formats <list>    exports besides scene.ply and poses.json, comma separated:
                           ply, glb, las, colmap, transforms, all, none (default: all)
-      --fold <N>          views vfold picks from a folder too large to work whole
-                          (default: as many as keep a pass under a minute at 512)
+      --frames <N>        frames taken from video, in all (default: as many as keep a
+                          pass under a minute at 512). A video is read through ffmpeg:
+                          every frame is looked at small, and one is taken each time
+                          the picture has moved a set share of the frame, the sharpest
+                          of those about that moment. They are written, full size, to
+                          <output>/frames, with frames.tsv saying what each one is
+      --move <x>          the share of the frame the picture moves between two frames
+                          taken, such as 0.15 (not given: the step that gives
+                          --frames; with neither, that step held between 0.05 and
+                          0.3). `vloopmap frames <video>` says what each step takes
+      --no-thin           take a video's frames alike all through. As it is, where the
+                          picture slides by as one piece (a flat side close up, the
+                          camera turning where it stands) frames are taken further
+                          apart, up to a whole frame: such a stretch shows much
+                          movement and little of where the camera is
+      --fold <N>          views vfold picks from a set too large to work whole
+                          (default: as many as keep a pass under a minute at 512).
+                          With a video it keeps N of the frames taken: --frames 400
+                          --fold 200 takes twice the frames and keeps the half that
+                          cover the scene
       --no-fold           work every photo, at whatever size that takes
       --minutes <N>       hold the whole run inside this (default 30; 0: no limit). The
                           passes end when another would not fit, and a folder of
                           thousands is thinned evenly before vfold reads it
       --sky / --no-sky    leave the sky out of the points (vsky finds it)
+      --people            leave the people and the bags they carry out of the points (vmask
+                          finds them). Only when asked for: they may be what was
+                          photographed, and a statue can pass for one. --no-people
+                          undoes a settings file's
+      --people-margin <%> how far around them is left out too, in percent of the photo's
+                          long side (default 2; 0 to 20), or of a panorama's cube
+                          face, where it stops at the face's edge. Raise it when edges
+                          of them stay behind. Asks for --people by itself
+      --people-conf <x>   how sure vmask has to be, 0.05 to 1 (default 0.08). Lower takes
+                          more: clothes over an arm, reflections, and more that is no
+                          person; 0.25 is vmask's own. Asks for --people by itself
       --ppisp / --no-ppisp  even out exposure and colour across the photos (vppisp)
                           vfold, vsky and vppisp are used when they are found beside
                           vloopmap, in a checkout next to it or on PATH, and only where
@@ -75,6 +106,11 @@ OPTIONS
   vloopmap parity <dump dir>     compare each stage with Meta's code (tools/ref_dump.py)
   vloopmap up <output> [ply]     find up again for a finished run and say how; with a
                                  second path, write the upright cloud there
+  vloopmap frames <video> [tsv]  look at every frame of a video and say how far the
+                                 picture moves in it; with a second path, write each
+                                 frame's sharpness and place there
+  vloopmap trial blur|cams|pairs|against ...  the trials behind the way frames are
+                                 taken from a video (src/trial.rs says how they are run)
 
 OUTPUT
   <out>/scene.ply   binary little endian: float x y z, uchar red green blue
@@ -106,9 +142,14 @@ pub const CFG_TEMPLATE: &str = "\
 # formats = ply,glb,las,colmap,transforms   # exports besides scene.ply and poses.json; none for none
 # vram    = 8000    # plan for this many MiB of free video memory
 # The sibling tools, used when found and where the photos call for them unless told here:
-# fold    = off     # or a number: the views vfold picks from a folder too large to work whole
+# frames  = 120     # frames taken from video, in all
+# move    = 0.15    # the share of the frame the picture moves between two frames taken from video
+# fold    = off     # or a number: the views vfold picks from a set too large to work whole
 # minutes = 30      # the whole run is held inside this; 0 for no limit
 # sky     = off     # on insists on vsky, off leaves the sky in
+# people  = on      # vmask finds the people and they stay out of the points; left in unless on
+# people-margin = 2    # percent of the photo's long side left out around them
+# people-conf = 0.08   # how sure vmask has to be of a person, 0.05 to 1
 # ppisp   = off     # on insists on vppisp, off leaves exposure and colour as shot
 # refine  = off     # leave the cameras as the model gave them (they are adjusted otherwise)
 # fisheye = 180     # degrees across a circular fisheye's disc; off works such photos as they are
@@ -117,9 +158,17 @@ pub const CFG_TEMPLATE: &str = "\
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Opts {
-    pub input: Option<String>,
-    pub images: Vec<String>,
+    /// Folders, lists, photos and videos, in the order given.
+    pub inputs: Vec<String>,
     pub out: Option<String>,
+    /// The output was the second path typed, with no -o before it.
+    pub out_by_place: bool,
+    /// Frames to take from video, in all.
+    pub frames: Option<usize>,
+    /// The share of the frame the picture moves between two frames taken.
+    pub step: Option<f32>,
+    /// Take a video's frames alike where its picture slides by as one piece too.
+    pub no_thin: bool,
     pub size: Option<usize>,
     pub passes: Option<usize>,
     pub fixed: bool,
@@ -133,6 +182,12 @@ pub struct Opts {
     /// Some(true) needs the tool, Some(false) leaves it out, None takes it when it is there.
     pub sky: Option<bool>,
     pub ppisp: Option<bool>,
+    /// Some(true) leaves the people out and needs vmask; None leaves them in, unlike the two above.
+    pub people: Option<bool>,
+    /// Percent of the photo's long side that goes with them, all around.
+    pub people_margin: Option<f32>,
+    /// The lowest score that counts as a person.
+    pub people_conf: Option<f32>,
     /// Degrees a circular fisheye sees across its disc; Some(0) leaves such photos as they are.
     pub fisheye: Option<u32>,
     /// Some(false) works photos twice as wide as high as they are, not as panoramas.
@@ -163,6 +218,10 @@ pub enum Cmd {
     Bench,
     Parity(String, Option<String>),
     Up(String, Option<String>),
+    /// A clip to measure, and where to write every frame's measurements.
+    Frames(String, Option<String>),
+    /// A trial of the way frames are taken from a video, and what it was given.
+    Trial(Vec<String>),
 }
 
 fn num<T: std::str::FromStr>(flag: &str, v: &str, what: &str) -> Result<T, String> {
@@ -193,6 +252,8 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
         }
         Some("bench") if args.len() == 1 => return Ok(Cmd::Bench),
         Some("up") if (2..=3).contains(&args.len()) => return Ok(Cmd::Up(args[1].clone(), args.get(2).cloned())),
+        Some("frames") if (2..=3).contains(&args.len()) && crate::video::is_video_name(&args[1]) => return Ok(Cmd::Frames(args[1].clone(), args.get(2).cloned())),
+        Some("trial") if args.len() >= 3 && matches!(args[1].as_str(), "blur" | "cams" | "pairs" | "against") => return Ok(Cmd::Trial(args[1..].to_vec())),
         Some("parity") if (2..=3).contains(&args.len()) => return Ok(Cmd::Parity(args[1].clone(), args.get(2).cloned())),
         _ => {}
     }
@@ -235,11 +296,18 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
             },
             "--fixed" => o.fixed = true,
             "--stretch" => o.stretch = true,
+            "--frames" => o.frames = Some(num(a, &val(a)?, "a number of frames")?),
+            "--move" => o.step = Some(num(a, &val(a)?, "a share of the frame, such as 0.1")?),
+            "--no-thin" => o.no_thin = true,
             "--fold" => o.fold = Some(num(a, &val(a)?, "a number of views")?),
             "--minutes" => o.minutes = Some(num(a, &val(a)?, "a whole number of minutes")?),
             "--no-fold" => o.fold = Some(0),
             "--sky" => o.sky = Some(true),
             "--no-sky" => o.sky = Some(false),
+            "--people" => o.people = Some(true),
+            "--no-people" => o.people = Some(false),
+            "--people-margin" => (o.people, o.people_margin) = (Some(true), Some(num(a, &val(a)?, "a percentage, such as 3")?)),
+            "--people-conf" => (o.people, o.people_conf) = (Some(true), Some(num(a, &val(a)?, "a number from 0.05 to 1")?)),
             "--ppisp" => o.ppisp = Some(true),
             "--no-ppisp" => o.ppisp = Some(false),
             "--fisheye" => o.fisheye = Some(num(a, &val(a)?, "a number of degrees")?),
@@ -270,19 +338,21 @@ pub fn parse(args: &[String]) -> Result<Cmd, String> {
     if vram_query {
         return Err("--vram takes a number of MiB when a run follows (alone, it prints the card's memory)".into());
     }
-    // Images given one by one are the input; anything else is input then output.
+    // With the output named by -o, everything else is input. Without it,
+    // photos and videos named one by one are the input, and anything else
+    // is input then output.
+    let named = o.out.is_some();
     for p in pos {
-        if is_image_name(&p) {
-            o.images.push(p);
-        } else if o.input.is_none() && o.images.is_empty() {
-            o.input = Some(p);
+        if named || is_image_name(&p) || is_video_name(&p) || o.inputs.is_empty() {
+            o.inputs.push(p);
         } else if o.out.is_none() {
             o.out = Some(p);
+            o.out_by_place = true;
         } else {
-            return Err(format!("one input and one output at most: what is {p:?}?"));
+            return Err(format!("one input and one output at most: what is {p:?}? (several inputs are one set when -o names the output)"));
         }
     }
-    if o.input.is_none() && o.images.is_empty() {
+    if o.inputs.is_empty() {
         return Ok(Cmd::Help);
     }
     check(&o)?;
@@ -304,8 +374,26 @@ pub fn check(o: &Opts) -> Result<(), String> {
             return Err(format!("-c {c}: a fraction from 0 to 1"));
         }
     }
+    if let Some(m) = o.people_margin {
+        if !(0.0..=20.0).contains(&m) {
+            return Err(format!("--people-margin {m}: a percentage of the photo's long side, 0 to 20"));
+        }
+    }
+    if let Some(c) = o.people_conf {
+        if !(0.05..=1.0).contains(&c) {
+            return Err(format!("--people-conf {c}: a number from 0.05 to 1"));
+        }
+    }
     if let Some(f) = &o.formats {
         crate::post::parse_formats(f).map_err(|e| format!("-f: {e}"))?;
+    }
+    if o.frames.is_some_and(|n| n < 2) {
+        return Err("--frames: two frames at least".into());
+    }
+    if let Some(x) = o.step {
+        if !(x.is_finite() && x > 0.0 && x <= 5.0) {
+            return Err(format!("--move {x}: a share of the frame, such as 0.1 for a tenth of it"));
+        }
     }
     if let Some(c) = o.cutoff {
         if !(c.is_finite() && c >= 0.0) {
@@ -335,9 +423,13 @@ pub fn apply_cfg(o: &mut Opts, text: &str, path: &Path) -> Result<(), String> {
             "formats" => o.formats = o.formats.take().or(Some(v.to_string())),
             "vram" => o.vram = o.vram.or(Some(num(k, v, "a number of MiB").map_err(e)?)),
             "fisheye" => o.fisheye = o.fisheye.or(Some(if v == "off" { 0 } else { num(k, v, "a number of degrees, or off").map_err(e)? })),
+            "people-margin" => o.people_margin = o.people_margin.or(Some(num(k, v, "a percentage, such as 3").map_err(e)?)),
+            "people-conf" => o.people_conf = o.people_conf.or(Some(num(k, v, "a number from 0.05 to 1").map_err(e)?)),
             "minutes" => o.minutes = o.minutes.or(Some(num(k, v, "a whole number of minutes").map_err(e)?)),
             "fold" => o.fold = o.fold.or(Some(if v == "off" { 0 } else { num(k, v, "a number of views, or off").map_err(e)? })),
-            "sky" | "ppisp" | "refine" | "pano" => {
+            "frames" => o.frames = o.frames.or(Some(num(k, v, "a number of frames").map_err(e)?)),
+            "move" => o.step = o.step.or(Some(num(k, v, "a share of the frame, such as 0.1").map_err(e)?)),
+            "sky" | "people" | "ppisp" | "refine" | "pano" => {
                 let on = match v {
                     "on" => true,
                     "off" => false,
@@ -345,6 +437,7 @@ pub fn apply_cfg(o: &mut Opts, text: &str, path: &Path) -> Result<(), String> {
                 };
                 let slot = match k {
                     "sky" => &mut o.sky,
+                    "people" => &mut o.people,
                     "ppisp" => &mut o.ppisp,
                     "pano" => &mut o.pano,
                     _ => &mut o.refine,
@@ -414,20 +507,38 @@ mod tests {
     fn short_flags_and_a_frame_list_are_understood() {
         let o = run("-b -w model/weights.loopmap -o out -c 0.5 -s 504 -k 16 frames.txt");
         assert_eq!((o.quiet, o.weights.as_deref(), o.out.as_deref()), (true, Some("model/weights.loopmap"), Some("out")));
-        assert_eq!((o.conf, o.size, o.passes, o.input.as_deref()), (Some(0.5), Some(504), Some(16), Some("frames.txt")));
+        assert_eq!((o.conf, o.size, o.passes, o.inputs), (Some(0.5), Some(504), Some(16), vec!["frames.txt".to_string()]));
         assert_eq!(p("-h").unwrap(), Cmd::Help);
     }
 
     #[test]
     fn positionals_are_input_then_output_or_a_set_of_images() {
         let o = run("scene results -y");
-        assert_eq!((o.input.as_deref(), o.out.as_deref()), (Some("scene"), Some("results")));
+        assert_eq!((o.inputs, o.out.as_deref()), (vec!["scene".to_string()], Some("results")));
         let o = run("a.jpg b.PNG -o x");
-        assert_eq!((o.images.len(), o.input, o.out.as_deref()), (2, None, Some("x")));
+        assert_eq!((o.inputs.len(), o.out.as_deref()), (2, Some("x")));
         assert!(p("a b c").unwrap_err().contains("what is"));
         let o = run("-- -odd-folder");
-        assert_eq!(o.input.as_deref(), Some("-odd-folder"));
+        assert_eq!(o.inputs, ["-odd-folder"]);
         assert_eq!(p("").unwrap(), Cmd::Help);
+    }
+
+    #[test]
+    fn videos_are_inputs_and_several_inputs_need_the_output_named() {
+        // A video named is input, like a photo: what follows it is the output.
+        let o = run("walk.MP4 results");
+        assert_eq!((o.inputs, o.out.as_deref()), (vec!["walk.MP4".to_string()], Some("results")));
+        let o = run("a.mov b.mov c.jpg");
+        assert_eq!((o.inputs.len(), o.out), (3, None));
+        // Two folders are input and output, unless -o says where the output goes.
+        let o = run("monday tuesday");
+        assert_eq!((o.inputs.len(), o.out.as_deref(), o.out_by_place), (1, Some("tuesday"), true));
+        let o = run("monday tuesday walk.mp4 -o both");
+        assert_eq!((o.inputs.len(), o.out.as_deref(), o.out_by_place), (3, Some("both"), false));
+        let o = run("walk.mp4 --frames 90 --move 0.12");
+        assert_eq!((o.frames, o.step), (Some(90), Some(0.12)));
+        assert!(p("walk.mp4 --frames 1").unwrap_err().contains("--frames"));
+        assert!(p("walk.mp4 --move 0").unwrap_err().contains("--move"));
     }
 
     #[test]
@@ -479,5 +590,25 @@ mod tests {
         assert!(e.contains("x.cfg line 1"), "{e}");
         assert!(apply_cfg(&mut Opts::default(), "colour = red", Path::new("x.cfg")).unwrap_err().contains("unknown key"));
         assert!(apply_cfg(&mut Opts::default(), "conf = 7", Path::new("x.cfg")).is_err());
+    }
+
+    #[test]
+    fn people_are_left_out_only_when_asked_for() {
+        assert_eq!((run("scene").people, run("scene --people").people), (None, Some(true)));
+        let mut o = run("scene");
+        apply_cfg(&mut o, "people = on", Path::new("x.cfg")).unwrap();
+        assert_eq!((o.people, o.sky), (Some(true), None));
+        // What is typed wins over the file.
+        let mut o = run("scene --no-people");
+        apply_cfg(&mut o, "people = on", Path::new("x.cfg")).unwrap();
+        assert_eq!(o.people, Some(false));
+        // How much of them asks for it too when typed; in the file it only says how.
+        let o = run("scene --people-margin 4 --people-conf 0.2");
+        assert_eq!((o.people, o.people_margin, o.people_conf), (Some(true), Some(4.0), Some(0.2)));
+        let mut o = run("scene");
+        apply_cfg(&mut o, "people-margin = 5", Path::new("x.cfg")).unwrap();
+        assert_eq!((o.people, o.people_margin), (None, Some(5.0)));
+        assert!(p("scene --people-margin 40").unwrap_err().contains("--people-margin"));
+        assert!(p("scene --people-conf 0").unwrap_err().contains("--people-conf"));
     }
 }

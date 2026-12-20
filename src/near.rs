@@ -1,8 +1,9 @@
 //! The sibling tools a run uses when they are there. vfold picks the views
 //! of a folder too large to work whole, vsky finds the sky, vppisp evens out
-//! exposure and colour. None is needed: without them a run is the model
-//! alone. Each is looked for as vdvlt looks: where its environment variable
-//! says (VFOLD, VSKY, VPPISP), beside vloopmap and up to four folders above
+//! exposure and colour, and vmask, only when asked for, finds the people.
+//! None is needed: without them a run is the model alone. Each is looked for
+//! as vdvlt looks: where its environment variable says (VFOLD, VSKY, VPPISP,
+//! VMASK), beside vloopmap and up to four folders above
 //! it (the file itself, or a checkout's target/release), then on PATH.
 
 use crate::img::Survey;
@@ -77,7 +78,12 @@ pub fn run(what: &str, program: &Path, args: &[OsString]) -> Result<(), String> 
 
 /// The file a sibling wrote for the photo `p` into `dir`: same stem, its own extension.
 pub fn twin(dir: &Path, p: &Path, ext: &str) -> PathBuf {
-    dir.join(p.file_stem().unwrap_or_default()).with_extension(ext)
+    // The stem whole: one with a dot of its own (a clip cut at 45.785 s)
+    // would lose what follows the dot to `with_extension`.
+    let mut name = p.file_stem().unwrap_or_default().to_os_string();
+    name.push(".");
+    name.push(ext);
+    dir.join(name)
 }
 
 /// Whether every photo has a file stem of its own, which is how the siblings name what they write.
@@ -94,16 +100,19 @@ fn os(a: impl Into<OsString>) -> OsString {
     a.into()
 }
 
-/// The `keep` views of the folder `dir` that cover it best, as vfold picks them.
-pub fn fold(vfold: &Path, dir: &Path, all: &[PathBuf], keep: usize, most: Option<usize>, work: &Path) -> Result<Vec<PathBuf>, String> {
+/// The `keep` views of the photos `all` that cover them best, as vfold picks
+/// them. `dir` is the folder they are all of, when the input was one folder.
+pub fn fold(vfold: &Path, dir: Option<&Path>, all: &[PathBuf], keep: usize, most: Option<usize>, work: &Path) -> Result<Vec<PathBuf>, String> {
     let list = work.join("fold.txt");
     // vfold decodes every photo it chooses from, and reads folders only. Past
     // `most`, it is shown every n-th photo under a numbered link: an even
     // thinning loses little that a pick of `keep` from thousands would keep.
+    // Photos that are not one folder's (several inputs, a video's frames
+    // among them) are shown to it the same way, every one of them.
     let thin = work.join("thin");
     let step = most.map_or(1, |m| all.len().div_ceil(m.max(keep)));
-    let mut from = dir;
-    if step > 1 {
+    let mut from = dir.unwrap_or(&thin);
+    if step > 1 || dir.is_none() {
         let _ = std::fs::remove_dir_all(&thin);
         std::fs::create_dir_all(&thin).map_err(|e| format!("cannot make {}: {e}", thin.display()))?;
         let link = |(i, p): (usize, &PathBuf)| {
@@ -112,11 +121,14 @@ pub fn fold(vfold: &Path, dir: &Path, all: &[PathBuf], keep: usize, most: Option
         };
         match all.iter().enumerate().step_by(step).try_for_each(link) {
             Ok(()) => {
-                say(&format!("{} photos are more than vfold reads inside the time: it chooses from every {step}. of them (--minutes 0 shows it all)", all.len()));
+                if step > 1 {
+                    say(&format!("{} photos are more than vfold reads inside the time: it chooses from every {step}. of them (--minutes 0 shows it all)", all.len()));
+                }
                 from = &thin;
             }
             // Links do not cross drives. Copying thousands of photos would cost more than it saves.
-            Err(_) => say(&format!("{} photos: vfold reads them all, which takes a while (the output folder is on another drive, so they could not be thinned by links)", all.len())),
+            Err(_) if dir.is_some() => say(&format!("{} photos: vfold reads them all, which takes a while (the output folder is on another drive, so they could not be thinned by links)", all.len())),
+            Err(_) => return Err("the photos are on another drive than the output folder, so they could not be gathered into one folder for it by links".into()),
         }
     }
     run(&format!("choosing the {keep} views that cover the set (vfold)"), vfold, &[os(from), os("-k"), os(keep.to_string()), os("--out"), os(&list)])?;
@@ -133,24 +145,84 @@ pub fn fold(vfold: &Path, dir: &Path, all: &[PathBuf], keep: usize, most: Option
     Ok(picked)
 }
 
-/// Which pixels of every working frame are sky, by vsky's masks; None when
-/// the photos have no sky to speak of. A mask is the photo's size, upright,
-/// white where there is something: it comes in through the loader the photo
-/// comes in through, so the two cannot disagree about a crop or a turn.
-pub fn sky(vsky: &Path, paths: &[PathBuf], sv: &Survey, long: usize, work: &Path) -> Result<Option<Vec<Vec<bool>>>, String> {
-    if !stems_differ(paths) {
-        return Err("two photos have the same file name, and it names its masks by them".into());
-    }
-    let (list, dir) = (work.join("frames.txt"), work.join("masks"));
+/// A yes or no for every pixel of every working frame.
+pub type Pixels = Vec<Vec<bool>>;
+
+/// The photos a masking sibling is run on, and where it works.
+pub struct Photos<'a> {
+    pub paths: &'a [PathBuf],
+    pub sv: &'a Survey,
+    /// The long side of the working frame.
+    pub long: usize,
+    pub work: &'a Path,
+}
+
+/// Which pixels of every working frame a sibling's masks paint black. A mask
+/// is the photo's size, upright, white where there is something to keep: it
+/// comes in through the loader the photo comes in through, so the two cannot
+/// disagree about a crop or a turn.
+fn masked(what: &str, tool: &Path, more: &[&str], folder: &str, on: &Photos) -> Result<Pixels, String> {
+    let Photos { paths, sv, long, work } = *on;
+    // A mask is named by its photo's stem. Two cameras' photos can share
+    // those: such a set is shown to the tool under numbered names.
+    let numbered = if stems_differ(paths) { None } else { Some(number(paths, &work.join("numbered"))?) };
+    let paths = numbered.as_deref().unwrap_or(paths);
+    let (list, dir) = (work.join("frames.txt"), work.join(folder));
     crate::fsx::write_text(&list, &lines(paths))?;
-    run("finding the sky (vsky)", vsky, &[os(&list), os("--masks"), os(&dir)])?;
+    let args: Vec<OsString> = [os(&list), os("--masks"), os(&dir)].into_iter().chain(more.iter().map(os)).collect();
+    run(what, tool, &args)?;
     let masks: Vec<PathBuf> = paths.iter().map(|p| twin(&dir, p, "png")).collect();
     if crate::img::survey(&masks, false)?.sizes != sv.sizes {
         return Err("its masks are not the size of the photos".into());
     }
     let (_, _, frames) = crate::img::load_all(&masks, sv, long)?;
-    let sky: Vec<Vec<bool>> = frames.iter().map(|f| f.chunks_exact(3).map(|p| p[0] < 128).collect()).collect();
-    let (n, all) = (sky.iter().flatten().filter(|s| **s).count(), sky.iter().map(Vec::len).sum::<usize>());
+    Ok(frames.iter().map(|f| f.chunks_exact(3).map(|p| p[0] < 128).collect()).collect())
+}
+
+/// The photos under numbered names in `dir`, in their order: links, or
+/// copies where the output is on another drive.
+fn number(paths: &[PathBuf], dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let put = |(i, p): (usize, &PathBuf)| {
+        let to = dir.join(format!("{i:06}.{}", p.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase()));
+        std::fs::hard_link(p, &to).or_else(|_| std::fs::copy(p, &to).map(|_| ())).map_err(|e| format!("cannot copy {} to {}: {e}", p.display(), to.display()))?;
+        Ok(to)
+    };
+    paths.iter().enumerate().map(put).collect()
+}
+
+/// Mark everything within `by` pixels of what is marked, in a frame `w` wide.
+fn grow(m: &mut [bool], w: usize, by: usize) {
+    if by == 0 || w == 0 {
+        return;
+    }
+    let (was, h) = (m.to_vec(), m.len() / w);
+    for y in 0..h {
+        for x in 0..w {
+            let on = |x: usize, y: usize| was[y * w + x];
+            // Only an edge pixel reaches anything that is not marked yet.
+            let inside = x > 0 && y > 0 && x + 1 < w && y + 1 < h && on(x - 1, y) && on(x + 1, y) && on(x, y - 1) && on(x, y + 1);
+            if !on(x, y) || inside {
+                continue;
+            }
+            for yy in y.saturating_sub(by)..(y + by + 1).min(h) {
+                let half = (by * by - yy.abs_diff(y).pow(2)).isqrt();
+                m[yy * w + x.saturating_sub(half)..yy * w + (x + half + 1).min(w)].fill(true);
+            }
+        }
+    }
+}
+
+/// How many pixels are marked, and how many there are.
+fn marked(p: &Pixels) -> (usize, usize) {
+    (p.iter().flatten().filter(|m| **m).count(), p.iter().map(Vec::len).sum())
+}
+
+/// The pixels that are sky, by vsky; None when the photos have no sky to speak of.
+pub fn sky(vsky: &Path, on: &Photos) -> Result<Option<Pixels>, String> {
+    let sky = masked("finding the sky (vsky)", vsky, &[], "masks", on)?;
+    let (n, all) = marked(&sky);
     // Under half a percent is a window or a puddle taken for sky as often as it is sky.
     if n * 200 < all {
         say("no sky to speak of in these photos");
@@ -158,6 +230,55 @@ pub fn sky(vsky: &Path, paths: &[PathBuf], sv: &Survey, long: usize, work: &Path
     }
     say(&format!("{:.0} percent of the photos is sky: it stays out of the points", 100.0 * n as f64 / all as f64));
     Ok(Some(sky))
+}
+
+/// The checkpoint vmask is run with: its own default, named so that what
+/// `can_mask` looked at is what the run uses.
+const PEOPLE_MODEL: &str = "yolo26x-seg.onnx";
+
+/// Whether vmask has its network, asked before anything is computed: it ships
+/// without one and downloads nothing, so a fresh copy of it cannot mask.
+pub fn can_mask(vmask: &Path) -> Result<(), String> {
+    let got = Command::new(vmask).args(["inspect", PEOPLE_MODEL]).stdin(Stdio::null()).output().map_err(|e| format!("could not start {}: {e}", vmask.display()))?;
+    if got.status.success() {
+        return Ok(());
+    }
+    // Its advice ends on an option of its own, which is none of ours.
+    let said = String::from_utf8_lossy(&got.stderr);
+    let said = said.split(", or pass --model").next().unwrap_or_default().trim();
+    Err(format!("the people are to be left out, and vmask cannot run: {}", said.strip_prefix("vmask: ").unwrap_or(said)))
+}
+
+/// People and what they carry. A bag on somebody's back is a class of its own
+/// to the network, and is not in the person's mask.
+const PEOPLE_CLASSES: &str = "person,backpack,handbag,suitcase";
+/// How sure vmask has to be, when nobody says. Its own 0.25 left in a jacket
+/// over an arm (0.12) and a person's reflection in a car door (0.09 to 0.18).
+/// What is masked wrongly costs one view of itself; who is left in is in the cloud.
+pub const PEOPLE_CONF: f32 = 0.08;
+/// Percent of the long side left out around them, when nobody says.
+pub const PEOPLE_MARGIN: f32 = 2.0;
+
+/// The pixels that are people, by vmask, with `margin` percent of the long
+/// side around them, and then the same without the margin; None when it finds
+/// nobody. It looks at each photo four ways up (about a quarter of a second in
+/// all): as shot alone it finds fewer people and leaves out more of what they
+/// carry. `dims` is each frame's working height and width.
+pub fn people(vmask: &Path, on: &Photos, dims: &[(usize, usize)], conf: f32, margin: f32) -> Result<Option<(Pixels, Pixels)>, String> {
+    let conf = conf.to_string();
+    let more = ["--turns", "4", "--model", PEOPLE_MODEL, "--classes", PEOPLE_CLASSES, "--conf", &conf];
+    let mut people = masked("finding the people (vmask)", vmask, &more, "people", on)?;
+    let alone = people.clone();
+    let by = (margin as f64 / 100.0 * on.long as f64).round() as usize;
+    people.iter_mut().zip(dims).for_each(|(m, d)| grow(m, d.1, by));
+    let (n, all) = marked(&people);
+    if n == 0 {
+        say("no people found in these photos");
+        return Ok(None);
+    }
+    let shown = people.iter().filter(|f| f.contains(&true)).count();
+    say(&format!("people in {shown} of {} photos, {:.1} percent of the pixels: they stay out of the points", people.len(), 100.0 * n as f64 / all as f64));
+    Ok(Some((people, alone)))
 }
 
 /// The cameras as vppisp reads them. vppisp places a point in a photo the way
@@ -207,6 +328,10 @@ pub struct Run<'a> {
     /// The output folder, scene.ply in it.
     pub out: &'a Path,
     pub work: &'a Path,
+    pub xyz: &'a [[f32; 3]],
+    pub rgb: &'a [[u8; 3]],
+    /// Where the people stood who were left out of the cloud.
+    pub people: &'a [[f32; 3]],
 }
 
 /// The photos with exposure and colour evened out by vppisp, fitted on this
@@ -229,7 +354,14 @@ pub fn even(vppisp: &Path, r: &Run, insist: bool) -> Result<Option<Vec<PathBuf>>
     crate::out::write_poses(&recon.join("poses.json"), &for_vppisp(r.cams, r.sv, r.dims, r.long))?;
     let (cloud, linked) = (r.out.join("scene.ply"), recon.join("scene.ply"));
     let _ = std::fs::remove_file(&linked);
-    if std::fs::hard_link(&cloud, &linked).is_err() {
+    if !r.people.is_empty() {
+        // vppisp knows what a photo does not see by what stands in front of it
+        // in the cloud. With the people gone it would read their clothes as the
+        // colour of the wall behind them. It takes no colour from a point that
+        // is pure black and lets it hide things all the same.
+        let (xyz, rgb) = ([r.xyz, r.people].concat(), [r.rgb, &vec![[0; 3]; r.people.len()]].concat());
+        crate::export::ply(&linked, &crate::export::Pts { xyz: &xyz, rgb: &rgb, r: crate::m3::IDENT })?;
+    } else if std::fs::hard_link(&cloud, &linked).is_err() {
         std::fs::copy(&cloud, &linked).map_err(|e| format!("cannot copy the cloud to {}: {e}", linked.display()))?;
     }
     run("evening out exposure and colour (vppisp)", vppisp, &[os(&list), os("--recon"), os(&recon), os("--size"), os(r.long.to_string()), os("--out"), os(&dir)])?;
@@ -294,10 +426,42 @@ mod tests {
     }
 
     #[test]
+    fn a_mask_grows_by_a_disc_and_stays_in_its_frame() {
+        let mut m = vec![false; 20 * 12];
+        m[6 * 20 + 10] = true;
+        grow(&mut m, 20, 3);
+        let on = |x: usize, y: usize| m[y * 20 + x];
+        assert!(on(13, 6) && on(7, 6) && on(10, 3) && on(10, 9) && on(12, 8));
+        assert!(!on(14, 6) && !on(13, 7) && !on(13, 9) && !on(10, 2));
+        // At a corner it is cut by the frame, and does not come in again on the other side.
+        let mut m = vec![false; 20 * 12];
+        m[19] = true;
+        grow(&mut m, 20, 2);
+        assert_eq!(m.iter().filter(|v| **v).count(), 3 + 2 + 1);
+        assert!(!m[20] && !m[40]);
+        let was = m.clone();
+        grow(&mut m, 20, 0);
+        assert_eq!(m, was);
+    }
+
+    #[test]
     fn what_a_sibling_writes_is_named_by_stem() {
         let p = [PathBuf::from("a/IMG_1.JPG"), PathBuf::from("b/img_1.png")];
         assert_eq!(twin(Path::new("m"), &p[0], "png"), PathBuf::from("m/IMG_1.png"));
+        // A stem keeps its own dots: a frame of a clip cut at 45.785 s.
+        assert_eq!(twin(Path::new("m"), Path::new("f/walk-00.45.785_000003.jpg"), "png"), PathBuf::from("m/walk-00.45.785_000003.png"));
         assert!(!stems_differ(&p));
+        // Two cameras' photos of one name are told apart by number, in their order.
+        let dir = std::env::temp_dir().join(format!("vloopmap_number_{}", std::process::id()));
+        let twins = ["a", "b"].map(|d| dir.join(d).join("IMG_1.JPG"));
+        for t in &twins {
+            std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+            std::fs::write(t, t.to_string_lossy().as_bytes()).unwrap();
+        }
+        let n = number(&twins, &dir.join("numbered")).unwrap();
+        assert!(stems_differ(&n) && n[1].ends_with("000001.jpg"));
+        assert_eq!(std::fs::read(&n[1]).unwrap(), twins[1].to_string_lossy().as_bytes());
+        std::fs::remove_dir_all(&dir).unwrap();
         assert!(stems_differ(&p[..1]));
     }
 }

@@ -8,7 +8,8 @@ use crate::plan::{self, Plan};
 use crate::scan::{self, Input};
 use crate::util::say;
 use crate::weights::Weights;
-use crate::{exif, export, fisheye, frames, fsx, heads, img, keep, m3, near, out, pano, post, refine};
+use crate::frames::Source;
+use crate::{exif, export, fisheye, frames, fsx, heads, img, keep, m3, near, out, pano, post, refine, video};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -29,18 +30,23 @@ fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
 /// No output given: a sibling of the input, never inside a folder of photos
 /// (a trainer pointed at that folder would take the results for photos).
 pub fn default_output(input: &Input) -> PathBuf {
+    // For one file, a list or a video: named for it, and in its folder unless that holds photos.
+    let beside = |file: &Path| {
+        let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+        let folder = file.parent().unwrap_or(Path::new("."));
+        if scan::dir_has_images(folder) {
+            with_suffix(folder, &format!("_{stem}_out_loopmap"))
+        } else {
+            folder.join(format!("{stem}_out_loopmap"))
+        }
+    };
     match input {
         Input::Dir(d) => with_suffix(d, "_out_loopmap"),
+        Input::List(l) => beside(l),
+        Input::Files(v) if v.len() == 1 => beside(&v[0]),
         Input::Files(v) => with_suffix(v[0].parent().unwrap_or(Path::new(".")), "_selection_out_loopmap"),
-        Input::List(l) => {
-            let stem = l.file_stem().unwrap_or_default().to_string_lossy();
-            let folder = l.parent().unwrap_or(Path::new("."));
-            if scan::dir_has_images(folder) {
-                with_suffix(folder, &format!("_{stem}_out_loopmap"))
-            } else {
-                folder.join(format!("{stem}_out_loopmap"))
-            }
-        }
+        // Several inputs: beside the first of them.
+        Input::Many(v) => with_suffix(if v[0].is_dir() { &v[0] } else { v[0].parent().unwrap_or(Path::new(".")) }, "_selection_out_loopmap"),
     }
 }
 
@@ -127,6 +133,18 @@ fn shape(w: &Weights, o: &Opts, count: usize, first: (usize, usize), card_free: 
     ))
 }
 
+/// What the photos' headers say; of frames a plan has not written yet, what
+/// their video's header said.
+fn survey(paths: &[PathBuf], unwritten: Option<&[(u32, u32)]>, stretch: bool) -> R<img::Survey> {
+    match unwritten {
+        Some(sizes) => {
+            let (shape, crops, turned, odd) = img::shapes(sizes, stretch);
+            Ok(img::Survey { shape, sizes: sizes.to_vec(), crops, turned, odd })
+        }
+        None => img::survey(paths, stretch),
+    }
+}
+
 /// About how many bytes a run writes: the points of every file that holds
 /// them, and the copies of the photos a COLMAP model comes with.
 fn output_bytes(points: usize, formats: &[&str], photos: &[PathBuf]) -> (u64, u64) {
@@ -141,21 +159,42 @@ fn output_bytes(points: usize, formats: &[&str], photos: &[PathBuf]) -> (u64, u6
 
 pub fn run(o: &Opts) -> R<PathBuf> {
     let t_all = Instant::now();
-    let input = scan::classify(o.input.as_deref(), &o.images)?;
-    let mut paths = frames::resolve(&input)?;
-    if paths.is_empty() {
+    let input = scan::classify(&o.inputs)?;
+    let sources = frames::resolve(&input)?;
+    if sources.is_empty() {
         return Err(match &input {
-            Input::Dir(d) => format!("no jpg or png photos in {}{}", d.display(), scan::empty_dir_hint(d)),
-            _ => "the list names no photos".into(),
+            Input::Dir(d) => format!("no jpg or png photos and no videos in {}{}", d.display(), scan::empty_dir_hint(d)),
+            _ => "the input names no photos and no videos".into(),
         });
+    }
+    let clips: Vec<PathBuf> = sources.iter().filter_map(|s| if let Source::Clip(p) = s { Some(p.clone()) } else { None }).collect();
+    let mut paths: Vec<PathBuf> = sources.iter().filter_map(|s| if let Source::Photo(p) = s { Some(p.clone()) } else { None }).collect();
+    if let (Input::Dir(d), true) = (&input, clips.is_empty()) {
+        let beside = scan::clips_in(d).len();
+        if beside > 0 {
+            say(&format!("{beside} video(s) in {} are left alone: the photos there are the input (a video is worked when it is named)", d.display()));
+        }
     }
     let out_dir = match &o.out {
         Some(p) => scan::absolute(p)?,
         None => default_output(&input),
     };
+    // Two folders typed are input and output. A second one that holds photos
+    // or videos and no run was more likely meant as input: say so, write nothing.
+    if o.out_by_place && scan::looks_like_input(&out_dir) {
+        return Err(format!(
+            "{0} is the second path, which is where the output goes, and it holds photos or videos. To work it with the first as one set, name the output: -o <folder>. To write there all the same: -o \"{0}\"",
+            out_dir.display()
+        ));
+    }
     // The siblings, each used where the photos call for it (near.rs). What they write goes to `work`.
     let vfold = near::want("vfold", (o.fold == Some(0)).then_some(false))?;
     let (vsky, vppisp) = (near::want("vsky", o.sky)?, near::want("vppisp", o.ppisp)?);
+    // People may be what was photographed: they are left out only when that is asked for.
+    let vmask = near::want("vmask", Some(o.people == Some(true)))?;
+    if let Some(v) = &vmask {
+        near::can_mask(v)?;
+    }
     let work = out_dir.join("prep");
     let budget = match o.minutes.unwrap_or(plan::MINUTES) {
         0 => None,
@@ -178,12 +217,74 @@ pub fn run(o: &Opts) -> R<PathBuf> {
         say(&format!("vloopmap {} - LoopMap on {}", env!("CARGO_PKG_VERSION"), g.name));
     }
 
+    // Video: the frames that stand for it are taken before anything is
+    // surveyed, as many as the card works quickly at the full size.
+    let mut filmed = String::from("no");
+    // A plan decodes nothing: the frames it counts have a size and no file yet.
+    let mut unwritten: Option<Vec<(u32, u32)>> = None;
+    if !clips.is_empty() {
+        let tools = video::tools()?;
+        let heads = clips.iter().map(|c| video::probe(&tools, c)).collect::<R<Vec<_>>>()?;
+        let (cw, ch) = heads[0].shown();
+        let (h0, w0) = img::size(ch as usize, cw as usize, plan::SIZES[0]);
+        let count = o.frames.unwrap_or_else(|| plan::quick_count(h0, w0, g.speed, limit).saturating_sub(paths.len())).max(2);
+        let dir = out_dir.join("frames");
+        let per_clip: Vec<Vec<PathBuf>> = if o.plan {
+            // About as many as a run would take, under the names it would give them.
+            let each = (count / heads.len()).max(2);
+            let made: Vec<Vec<PathBuf>> = heads.iter().enumerate().map(|(k, c)| (0..each.min(c.count.max(2))).map(|i| dir.join(format!("video{k}_{i:06}.jpg"))).collect()).collect();
+            say(&format!(
+                "{} video(s): the plan below takes {} frames from them. How many a run takes is for its look at every frame to say: about {count} at most{}",
+                heads.len(),
+                made.iter().map(Vec::len).sum::<usize>(),
+                if o.frames.is_some() { ", as --frames asks" } else { ", which keeps a pass quick at the full size" }
+            ));
+            let mut sizes = Vec::new();
+            let mut k = 0;
+            for s in &sources {
+                match s {
+                    Source::Photo(p) => sizes.push(exif::info(p)?.upright()),
+                    Source::Clip(_) => {
+                        sizes.extend(std::iter::repeat_n(heads[k].shown(), made[k].len()));
+                        k += 1;
+                    }
+                }
+            }
+            unwritten = Some(sizes);
+            filmed = "planned".into();
+            made
+        } else {
+            let taken = video::take(&tools, &heads, &dir, count, o.frames.is_some(), o.step, !o.no_thin)?;
+            filmed = taken.note;
+            taken.frames
+        };
+        // A video's frames stand in the order where the video was named.
+        let mut each = per_clip.into_iter();
+        paths = sources
+            .iter()
+            .flat_map(|s| match s {
+                Source::Photo(p) => vec![p.clone()],
+                Source::Clip(_) => each.next().unwrap_or_default(),
+            })
+            .collect();
+        if paths.len() < 2 {
+            return Err(format!("the video gave {} frame(s): a reconstruction needs two views at least", paths.len()));
+        }
+    }
+
     // One grid for every photo, in the shape most of them have; a photo held
     // the other way gets it turned a quarter.
-    let mut sv = img::survey(&paths, o.stretch)?;
-    // A folder too large to work whole at a size worth having: the views that cover it, at the full size.
+    let mut sv = survey(&paths, unwritten.as_deref(), o.stretch)?;
+    // A set too large to work whole at a size worth having: the views that
+    // cover it, at the full size. Photos named one by one or in a list are
+    // the set that was asked for, and so are frames counted by --frames.
     let mut folded = String::from("no");
-    if let (Some(vfold), Input::Dir(dir), None) = (&vfold, &input, o.size) {
+    let whole = (matches!(&input, Input::Dir(_) | Input::Many(_)) || !clips.is_empty()) && (o.frames.is_none() || o.fold.is_some());
+    let folder = match &input {
+        Input::Dir(d) if clips.is_empty() => Some(d.as_path()),
+        _ => None,
+    };
+    if let (Some(vfold), true, None) = (&vfold, whole, o.size) {
         let (all, (sh, sw)) = (paths.len(), (sv.shape.1 as usize, sv.shape.0 as usize));
         let (h0, w0) = img::size(sh, sw, plan::SIZES[0]);
         let keep = o.fold.unwrap_or_else(|| plan::quick_count(h0, w0, g.speed, limit));
@@ -195,15 +296,18 @@ pub fn run(o: &Opts) -> R<PathBuf> {
             if o.plan {
                 say(&format!("the plan below is for the first {keep}; which {keep} is for vfold to say"));
                 paths.truncate(keep);
+                if let Some(sizes) = &mut unwritten {
+                    sizes.truncate(keep);
+                }
             } else {
                 std::fs::create_dir_all(&work).map_err(|e| format!("cannot make {}: {}", work.display(), fsx::explain(&e)))?;
-                match near::fold(vfold, dir, &paths, keep, budget.map(plan::fold_most), &work) {
+                match near::fold(vfold, folder, &paths, keep, budget.map(plan::fold_most), &work) {
                     Ok(picked) => paths = picked,
                     Err(e) => say(&format!("vfold did not do it ({e}): working them all")),
                 }
             }
             if paths.len() != all {
-                sv = img::survey(&paths, o.stretch)?;
+                sv = survey(&paths, unwritten.as_deref(), o.stretch)?;
                 folded = format!("{} of {all}", paths.len());
             }
         }
@@ -303,7 +407,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
                     "it stops when the result settles or the passes stop converging, usually after 4 to 8, at most {passes}{}",
                     budget.map_or(String::new(), |b| {
                         // Three passes are run whatever the clock says: what they and the steps around them come to.
-                        let least = t_all.elapsed().as_secs_f64() + geom.f as f64 * if vsky.is_some() { 0.3 } else { 0.05 } + 3.0 * est + plan::after_passes(geom.f, vppisp.is_some());
+                        let least = t_all.elapsed().as_secs_f64() + geom.f as f64 * (if vsky.is_some() { 0.3 } else { 0.05 } + if vmask.is_some() { 0.25 } else { 0.0 }) + 3.0 * est + plan::after_passes(geom.f, vppisp.is_some());
                         if least > b {
                             format!("; three passes and the steps around them take about {:.0} minutes here, more than the {:.0} asked for (fewer photos or a smaller --size keep to it)", least / 60.0, b / 60.0)
                         } else {
@@ -313,20 +417,22 @@ pub fn run(o: &Opts) -> R<PathBuf> {
                 ) }
         ));
     }
-    match (&vsky, &vppisp) {
-        (None, None) => {}
-        (sky, ppisp) => say(&format!(
-            "with {}: {} (--no-sky, --no-ppisp leave them out)",
-            [sky.as_ref().map(|_| "vsky"), ppisp.as_ref().map(|_| "vppisp")].into_iter().flatten().collect::<Vec<_>>().join(" and "),
-            [sky.as_ref().map(|_| "sky stays out of the points"), ppisp.as_ref().map(|_| "exposure and colour are evened out where they differ")].into_iter().flatten().collect::<Vec<_>>().join(", ")
-        )),
+    for (tool, does, without) in [
+        (&vsky, "with vsky: sky stays out of the points", "--no-sky leaves it in"),
+        (&vmask, "with vmask: people and their bags stay out of the points", "--no-people leaves them in"),
+        (&vppisp, "with vppisp: exposure and colour are evened out where they differ", "--no-ppisp leaves them as shot"),
+    ] {
+        if tool.is_some() {
+            say(&format!("{does} ({without})"));
+        }
     }
     // A full disk after the last pass would waste the whole run: say so now.
     let formats = post::parse_formats(o.formats.as_deref().unwrap_or("all"))?;
     let points = ((geom.f * geom.h * geom.w) as f64 * (1.0 - conf as f64)) as usize;
     let (clouds, copies) = output_bytes(points, &formats, &paths);
     // While it runs, vppisp's evened photos sit in the working folder: about the photos over again.
-    let prep = if vppisp.is_some() { output_bytes(0, &["colmap"], &paths).1 } else { 0 };
+    // With people left out, so does a second cloud that still has them (near.rs, `even`).
+    let prep = if vppisp.is_some() { output_bytes(0, &["colmap"], &paths).1 + if vmask.is_some() { 15 * (geom.f * geom.h * geom.w) as u64 } else { 0 } } else { 0 };
     let disk = plan::disk_free(&out_dir);
     say(&format!(
         "output: {} (about {}{}{}{})",
@@ -352,16 +458,29 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     }
 
     let long = geom.w.max(geom.h);
-    if vsky.is_some() || vppisp.is_some() {
+    if vsky.is_some() || vmask.is_some() || vppisp.is_some() {
         std::fs::create_dir_all(&work).map_err(|e| format!("cannot make {}: {}", work.display(), fsx::explain(&e)))?;
     }
     // A sibling that fails costs its own step, not the run.
+    let photos = near::Photos { paths: &paths, sv: &sv, long, work: &work };
     let sky = vsky.as_ref().and_then(|v| {
-        near::sky(v, &paths, &sv, long, &work).unwrap_or_else(|e| {
+        near::sky(v, &photos).unwrap_or_else(|e| {
             say(&format!("vsky did not do it ({e}): the sky stays in"));
             None
         })
     });
+    let mut peopled = if vmask.is_some() { "none found" } else { "no" };
+    let people = vmask.as_ref().and_then(|v| {
+        near::people(v, &photos, &dims, o.people_conf.unwrap_or(near::PEOPLE_CONF), o.people_margin.unwrap_or(near::PEOPLE_MARGIN)).unwrap_or_else(|e| {
+            say(&format!("vmask did not do it ({e}): the people stay in"));
+            peopled = "failed";
+            None
+        })
+    });
+    let (people, alone) = people.unzip();
+    if people.is_some() {
+        peopled = "yes";
+    }
 
     let t0 = Instant::now();
     let (h, wd, mut rgb) = img::load_all(&paths, &sv, long)?;
@@ -452,11 +571,24 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     }
     let mut depths: Vec<Vec<f32>> = Vec::with_capacity(geom.f);
     let mut doubts: Vec<Vec<u16>> = Vec::with_capacity(geom.f);
+    // The doubts the cameras are refined by, when people are left out: without
+    // the margin around them. What stands beside somebody can be all that ties
+    // a few photos to the rest (four of 23 went twice as far off with it).
+    let mut matched: Vec<Vec<u16>> = Vec::new();
+    // The doubts of the people's pixels and their margin, for vppisp (near.rs, `even`).
+    let mut theirs: Vec<Vec<u16>> = Vec::new();
     heads::depth(&mut g, &mut w, geom, &sv.turned, &taps, &mut |f, d| {
         let mut q = keep::doubts(d, dims[f].0, dims[f].1);
-        // Sky is no point, however sure its depth looks.
-        if let Some(sky) = &sky {
-            q.iter_mut().zip(&sky[f]).filter(|(_, s)| **s).for_each(|(q, _)| *q = u16::MAX);
+        let sky_at = |i: usize| sky.as_ref().is_some_and(|s| s[f][i]);
+        if let (Some(people), true) = (&people, vppisp.is_some()) {
+            theirs.push(q.iter().enumerate().map(|(i, q)| if people[f][i] && !sky_at(i) { *q } else { u16::MAX }).collect());
+        }
+        if let Some(alone) = &alone {
+            matched.push(q.iter().enumerate().map(|(i, q)| if sky_at(i) || alone[f][i] { u16::MAX } else { *q }).collect());
+        }
+        // Sky is no point, however sure its depth looks; nor is who walked through.
+        for gone in [&sky, &people].into_iter().flatten() {
+            q.iter_mut().zip(&gone[f]).filter(|(_, g)| **g).for_each(|(q, _)| *q = u16::MAX);
         }
         doubts.push(q);
         depths.push(d.to_vec());
@@ -475,7 +607,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     let mut fish_lens: Vec<[f64; 6]> = Vec::new();
     if o.refine != Some(false) && geom.f >= 2 {
         let t0 = Instant::now();
-        refined = match refine::run(&refine::Job { paths: &paths, crops: &sv.crops, dims: &dims, depths: &depths, doubts: &doubts, limit, groups: &lens, fish: fish.as_ref().map(|f| f.2), taken: fish.as_ref().map_or(&[], |f| &f.0), taken_sizes: fish.as_ref().map_or(&[], |f| &f.1), rig: rig.as_ref() }, &mut cams) {
+        refined = match refine::run(&refine::Job { paths: &paths, crops: &sv.crops, dims: &dims, depths: &depths, doubts: if matched.is_empty() { &doubts } else { &matched }, limit, groups: &lens, fish: fish.as_ref().map(|f| f.2), taken: fish.as_ref().map_or(&[], |f| &f.0), taken_sizes: fish.as_ref().map_or(&[], |f| &f.1), rig: rig.as_ref() }, &mut cams) {
             Ok((what, fitted)) => {
                 say(&format!("cameras refined in {:.1} s: {what}", t0.elapsed().as_secs_f64()));
                 if let (Some(l), Some(fz)) = (fitted.first(), &fish) {
@@ -511,14 +643,28 @@ pub fn run(o: &Opts) -> R<PathBuf> {
     if !matches!(&input, Input::List(l) if *l == listed) {
         fsx::write_text(&listed, &paths.iter().map(|p| format!("{}\n", p.display())).collect::<String>())?;
     }
-    say(&format!("{count} points of {pixels} pixels in scene.ply{}", if unusable > 0 { format!(" ({unusable} pixels are sky or had no usable depth)") } else { String::new() }));
+    let left = match (&sky, &people) {
+        (Some(_), Some(_)) => "are sky or people or ",
+        (Some(_), None) => "are sky or ",
+        (None, Some(_)) => "are people or ",
+        (None, None) => "",
+    };
+    say(&format!("{count} points of {pixels} pixels in scene.ply{}", if unusable > 0 { format!(" ({unusable} pixels {}had no usable depth)", left) } else { String::new() }));
 
     // Exposure and colour, fitted on the cameras and points just made. The
     // geometry stands; the points take their colours from the evened photos,
     // and the camera exports refer to those.
     let mut evened = "no";
+    let stood = if theirs.is_empty() {
+        Vec::new()
+    } else {
+        // Every usable one of them: an edge in doubt hides what is behind it too.
+        let n = theirs.iter().flatten().filter(|q| **q != u16::MAX).count();
+        out::cloud(&cams, &depths, &theirs, u16::MAX as u32, n, &rgb, &dims)?.0
+    };
+    drop(theirs);
     let fixed = vppisp.as_ref().and_then(|v| {
-        let r = near::Run { paths: &paths, sv: &sv, cams: &cams, dims: &dims, long, out: &out_dir, work: &work };
+        let r = near::Run { paths: &paths, sv: &sv, cams: &cams, dims: &dims, long, out: &out_dir, work: &work, xyz: &xyz, rgb: &colours, people: &stood };
         near::even(v, &r, o.ppisp == Some(true)).unwrap_or_else(|e| {
             say(&format!("vppisp did not do it ({e}): colours stay as shot"));
             None
@@ -537,7 +683,7 @@ pub fn run(o: &Opts) -> R<PathBuf> {
             say("vppisp's photos are not the size of the originals: colours stay as shot");
         }
     }
-    drop((depths, doubts, rgb));
+    drop((depths, doubts, rgb, stood));
 
     // The exports. A failure here is reported after run.txt is written: the
     // reconstruction itself is on disk and worth a record.
@@ -566,13 +712,15 @@ pub fn run(o: &Opts) -> R<PathBuf> {
 
     let total_s = t_all.elapsed().as_secs_f64();
     let record = format!(
-        "vloopmap {}\ncard = {}\nweights = {}\nphotos = {}\npicked_by_vfold = {}\nsky_left_out = {}\nexposure_evened = {}\ndrawn_again = {}\ncameras_refined = {}\nfirst = {}\nsize = {}x{}\nturned = {}\ntokens = {}\npasses = {}\nstopped = {}\nsignals = {}\nconf = {}\npoints = {}\npixels = {}\nformats = {}\nexports = {}\npeak_vram_mib = {}\nloop_seconds = {:.2}\nseconds = {:.2}\n",
+        "vloopmap {}\ncard = {}\nweights = {}\nphotos = {}\nfrom_video = {}\npicked_by_vfold = {}\nsky_left_out = {}\npeople_left_out = {}\nexposure_evened = {}\ndrawn_again = {}\ncameras_refined = {}\nfirst = {}\nsize = {}x{}\nturned = {}\ntokens = {}\npasses = {}\nstopped = {}\nsignals = {}\nconf = {}\npoints = {}\npixels = {}\nformats = {}\nexports = {}\npeak_vram_mib = {}\nloop_seconds = {:.2}\nseconds = {:.2}\n",
         env!("CARGO_PKG_VERSION"),
         g.name,
         weights_path.display(),
         geom.f,
+        filmed,
         folded,
         if sky.is_some() { "yes" } else { "no" },
+        peopled,
         evened,
         flat,
         refined,
