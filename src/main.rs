@@ -140,7 +140,7 @@ mod tests {
             .flat_map(|d| std::fs::read_dir(root.join(d)).into_iter().flatten().flatten().map(|e| e.path()))
             .filter(|p| p.extension().is_some_and(|e| ["rs", "cu", "py"].iter().any(|x| e == *x)))
             .collect();
-        files.extend(["build.bat", "Cargo.toml", "README.md", "NOTICE"].iter().map(|f| root.join(f)).filter(|p| p.exists()));
+        files.extend(["build.bat", "vloopmap-menu.bat", "Cargo.toml", "README.md", "NOTICE"].iter().map(|f| root.join(f)).filter(|p| p.exists()));
         assert!(files.len() > 15);
         for f in files {
             let bytes = std::fs::read(&f).unwrap();

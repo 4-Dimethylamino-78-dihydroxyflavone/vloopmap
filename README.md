@@ -16,6 +16,8 @@ vloopmap --fetch                         ->  gather all it can need in its folde
 vloopmap --convert model.safetensors     ->  make the weight file oneself
 ```
 
+**A menu.** `vloopmap-menu.bat` puts every setting on one screen: double-click it, or drop a folder of photos, videos or a list on it. A number changes a setting, `P` says what would run, `R` runs it, `S` keeps the settings for next time. It shows the command line it puts together. It wants `vloopmap.exe` beside it, in `target\release`, or on `PATH`.
+
 **Noncommercial research use only.** That goes for this program, for the weights (Meta's own and the converted ones in the releases) and for every point cloud and camera pose made with them: all are under Meta's FAIR Noncommercial Research License. See [Licence](#licence).
 
 ## What it does

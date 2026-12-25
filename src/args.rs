@@ -626,6 +626,19 @@ mod tests {
         assert!(apply_cfg(&mut Opts::default(), "conf = 7", Path::new("x.cfg")).is_err());
     }
 
+    /// vloopmap-menu.bat writes command lines: an option renamed here has to be renamed there.
+    #[test]
+    fn the_menu_types_only_options_there_are() {
+        let menu = include_str!("../vloopmap-menu.bat");
+        let typed: Vec<&str> = menu.lines().filter(|l| l.contains("set \"ARGS=")).flat_map(|l| l.split([' ', '"', ')'])).filter(|w| w.starts_with("--")).collect();
+        assert!(typed.len() > 20, "{typed:?}");
+        for t in typed {
+            let words: Vec<String> = ["scene", t, "1"].iter().map(|s| s.to_string()).collect();
+            let e = backend(&words).and_then(|(rest, _)| parse(&rest)).err().unwrap_or_default();
+            assert!(!e.contains("unknown option"), "{t}: {e}");
+        }
+    }
+
     #[test]
     fn people_are_left_out_only_when_asked_for() {
         assert_eq!((run("scene").people, run("scene --people").people), (None, Some(true)));

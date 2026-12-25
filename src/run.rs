@@ -391,7 +391,7 @@ fn go(o: &Opts, card: Option<&mut Gpu>) -> R<PathBuf> {
         t_all += t_fetch.elapsed();
         if let Some(vfold) = &vfold {
             say(&format!(
-                "{all} photos would be worked at {small} to keep a pass under {limit:.0} s: vfold picks the {keep} that cover the set, for the full size (--no-fold works them all)"
+                "{all} photos would be worked at {small} to keep a pass under {limit:.0} s: vfold picks the {keep} that cover the set, for the full size (vloopmap --no-fold works them all)"
             ));
             if o.plan {
                 say(&format!("the plan below is for the first {keep}; which {keep} is for vfold to say"));

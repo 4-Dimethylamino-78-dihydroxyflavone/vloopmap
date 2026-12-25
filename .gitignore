@@ -3,6 +3,7 @@
 /model
 /runtime
 /vloopmap.cfg
+/vloopmap-menu.cfg
 # Meta's checkpoint and source checkout, and the papers: reference material, not part of this project.
 /loopmap
 /loopmap-main
